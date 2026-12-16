@@ -77,10 +77,10 @@
 #   accessed directly. (example: "foo.example.com,bar.example.com")
 #
 ###
-### Latest as of 2026-03-11:
+### Latest as of 2026-12-15:
 ###   https://catalog.redhat.com/en/software/containers/ubi8/openjdk-17-runtime/618bdc5f843af1624c4e4ba8
-### updated by tatu.saloranta@ibm.com
-FROM registry.access.redhat.com/ubi8/openjdk-17-runtime:1.23-4.1771813015
+### updated by Eric Hare
+FROM registry.access.redhat.com/ubi8/openjdk-17-runtime:1.23-9.1796771888
 
 # CVE-2025-6965: update sqlite-libs to patched version (RHSA-2025:12010)
 USER 0
