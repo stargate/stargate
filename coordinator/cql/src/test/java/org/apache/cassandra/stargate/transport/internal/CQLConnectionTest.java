@@ -487,6 +487,139 @@ public class CQLConnectionTest {
   }
 
   @Test
+  public void testIncompleteUnsupportedVersionClosesPreV5WithoutResponse() throws Exception {
+    CqlTestChannel channel = new CqlTestChannel();
+    channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {1, 0, 0x07, 0x01, 0, 0, 0}));
+    channel.runPendingTasks();
+
+    assertThat(channel.responses()).isEmpty();
+    assertThat(channel.isOpen()).isFalse();
+  }
+
+  @Test
+  public void testUnknownStreamErrorClosesV5ConnectionAfterErrorFrame() throws Exception {
+    CqlTestChannel channel = startedChannel(new HoldingConfigurator());
+    channel.pipeline().fireExceptionCaught(new ProtocolException("Unknown stream failure"));
+    channel.runPendingTasks();
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).getStreamId()).isEqualTo(0);
+    assertThat(((ErrorMessage) responses.get(0)).error)
+        .isInstanceOf(ProtocolException.class)
+        .hasMessageContaining("Unknown stream failure");
+    assertThat(channel.isOpen()).isFalse();
+  }
+
+  @Test
+  public void testMalformedStartupDecodeErrorIsAnsweredOnItsStream() throws Exception {
+    CqlTestChannel channel = new CqlTestChannel();
+    // STARTUP with truncated string-map body (declares 1 entry but provides no bytes)
+    ByteBuf body = Unpooled.buffer(2).writeShort(1);
+    channel.sendUnframed(
+        Envelope.create(
+            Message.Type.STARTUP,
+            15,
+            ProtocolVersion.V4,
+            EnumSet.noneOf(Envelope.Header.Flag.class),
+            body));
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).getStreamId()).isEqualTo(15);
+    assertThat(((ErrorMessage) responses.get(0)).error).isInstanceOf(ProtocolException.class);
+    channel.close();
+  }
+
+  @Test
+  public void testV4DecompressionErrorIsAnsweredOnItsStream() throws Exception {
+    CqlTestChannel channel = new CqlTestChannel();
+    Map<String, String> options = CqlTestChannel.startupOptions();
+    options.put(StartupMessage.COMPRESSION, "lz4");
+    assertThat(channel.startup(ProtocolVersion.V4, options).type).isEqualTo(Message.Type.READY);
+
+    // LZ4 compressed body declaring negative uncompressed length
+    ByteBuf body = Unpooled.buffer(8).writeInt(0x80000000).writeInt(0);
+    channel.sendUnframed(
+        Envelope.create(
+            Message.Type.OPTIONS,
+            17,
+            ProtocolVersion.V4,
+            EnumSet.of(Envelope.Header.Flag.COMPRESSED),
+            body));
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).getStreamId()).isEqualTo(17);
+    assertThat(((ErrorMessage) responses.get(0)).error)
+        .isInstanceOf(ProtocolException.class)
+        .hasMessageContaining("Invalid uncompressed frame length");
+    channel.close();
+  }
+
+  @Test
+  public void testUnexpectedMessageDuringSetupIsAnsweredOnItsStream() throws Exception {
+    CqlTestChannel channel = new CqlTestChannel();
+    channel.sendUnframed(
+        Envelope.create(
+            Message.Type.REGISTER,
+            3,
+            ProtocolVersion.V4,
+            EnumSet.noneOf(Envelope.Header.Flag.class),
+            Unpooled.EMPTY_BUFFER));
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).getStreamId()).isEqualTo(3);
+    assertThat(((ErrorMessage) responses.get(0)).error)
+        .hasMessageContaining("expecting STARTUP or OPTIONS");
+    assertThat(channel.isOpen()).isFalse();
+  }
+
+  @Test
+  public void testRefusedStartupIsAnsweredOnItsStream() throws Exception {
+    testRefusedStartup(ProtocolVersion.V4);
+    testRefusedStartup(ProtocolVersion.V5);
+  }
+
+  private void testRefusedStartup(ProtocolVersion version) throws Exception {
+    CqlTestChannel channel = new CqlTestChannel();
+    double protocolExceptions = protocolExceptions();
+    Map<String, String> options = CqlTestChannel.startupOptions();
+    options.put(StartupMessage.COMPRESSION, "unknown");
+    StartupMessage startup = new StartupMessage(options);
+    startup.setStreamId(1);
+    channel.sendUnframed(startup.encode(version));
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).getStreamId()).isEqualTo(1);
+    assertThat(((ErrorMessage) responses.get(0)).error).isInstanceOf(ProtocolException.class);
+    assertThat(protocolExceptions()).isEqualTo(protocolExceptions + 1);
+
+    // the connection stays open for another STARTUP
+    assertThat(channel.startup(version).type).isEqualTo(Message.Type.READY);
+    channel.close();
+  }
+
+  @Test
+  public void testUnrecoverableEnvelopeDecodingErrorInLargeMessage() throws Exception {
+    // an error in the envelope header of a large message is fatal, and answered on its stream
+    CqlTestChannel channel = startedChannel(new HoldingConfigurator());
+    ByteBuffer bytes = bytes(options(7, LARGE_MESSAGE_SIZE));
+    bytes.put(4, (byte) 99);
+    ByteBuffer first = bytes.duplicate();
+    first.limit(MAX_FRAMED_PAYLOAD_SIZE);
+    channel.sendFrame(false, first);
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).getStreamId()).isEqualTo(7);
+    assertThat(((ErrorMessage) responses.get(0)).error).hasMessageContaining("Unknown opcode 99");
+    assertThat(channel.isOpen()).isFalse();
+  }
+
+  @Test
   public void testUnknownOpcodeClosesConnection() throws Exception {
     // a V4 header with opcode 99
     testInvalidHeaderClosesConnection(4, 0, 0, 1, 99, 0, 0, 0, 0);

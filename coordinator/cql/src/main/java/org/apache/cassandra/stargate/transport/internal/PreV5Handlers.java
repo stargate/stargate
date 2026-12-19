@@ -235,12 +235,18 @@ public class PreV5Handlers {
       if (ctx.channel().isOpen()) {
         ExceptionHandlers.UnexpectedChannelExceptionHandler handler =
             new ExceptionHandlers.UnexpectedChannelExceptionHandler(ctx.channel(), false);
-        ErrorMessage errorMessage = ErrorMessage.fromException(cause, handler);
-        ChannelFuture future = ctx.writeAndFlush(errorMessage.encode(getConnectionVersion(ctx)));
-        // On protocol exception, close the channel as soon as the message have been sent.
-        // Most cases of PE are wrapped and not fatal, so the check below is expected to fail more
-        // often than not.
-        if (isFatal(cause)) future.addListener((ChannelFutureListener) f -> ctx.close());
+        ErrorMessage.WithStreamId withStreamId =
+            ErrorMessage.fromExceptionWithStreamId(cause, handler);
+        if (!withStreamId.hasStreamId()) {
+          ctx.close();
+        } else {
+          ChannelFuture future =
+              ctx.writeAndFlush(withStreamId.message.encode(getConnectionVersion(ctx)));
+          // On protocol exception, close the channel as soon as the message have been sent.
+          // Most cases of PE are wrapped and not fatal, so the check below is expected to fail more
+          // often than not.
+          if (isFatal(cause)) future.addListener((ChannelFutureListener) f -> ctx.close());
+        }
       }
       if (Throwables.anyCauseMatches(cause, t -> t instanceof ProtocolException)) {
         // if any ProtocolExceptions is not silent, then handle

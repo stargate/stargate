@@ -358,7 +358,8 @@ public class Envelope {
       int firstByte = buffer.getByte(idx++);
       Message.Direction direction = Message.Direction.extractFromVersion(firstByte);
       int versionNum = firstByte & PROTOCOL_VERSION_MASK;
-      ProtocolVersion version;
+      ProtocolVersion version = null;
+      ProtocolException versionError = null;
       try {
         version =
             ProtocolVersion.decode(
@@ -366,21 +367,37 @@ public class Envelope {
                 TransportDescriptor.getNativeTransportAllowOlderProtocols(),
                 protocolFilter);
       } catch (ProtocolException e) {
-        throw invalidHeader(buffer, e);
+        // defer throw to attempt to extract the stream id
+        versionError = e;
       }
 
-      // Wait until we have the complete header
-      if (readableBytes < Header.LENGTH) return null;
+      // Wait until we have the complete header. A refused version uses that version's header
+      // layout, which is one byte shorter for v1 and v2.
+      boolean shortHeader =
+          versionError != null
+              && versionNum >= ProtocolVersion.V1.asInt()
+              && versionNum < ProtocolVersion.V3.asInt();
+      if (readableBytes < (shortHeader ? Header.LENGTH - 1 : Header.LENGTH)) {
+        // without a complete header there is no stream id to answer on
+        if (versionError != null) throw invalidHeader(buffer, versionError);
+        return null;
+      }
 
       int flags = buffer.getByte(idx++);
+      if (versionError != null) {
+        // protocol versions 1 and 2 use a shorter header with a single-byte stream id
+        int recoveredStreamId = shortHeader ? buffer.getByte(idx) : buffer.getShort(idx);
+        throw ErrorMessage.wrap(invalidHeader(buffer, versionError), recoveredStreamId);
+      }
+      int streamId = buffer.getShort(idx);
+
       EnumSet<Header.Flag> decodedFlags;
       try {
         decodedFlags = decodeFlags(version, flags);
       } catch (ProtocolException e) {
-        throw invalidHeader(buffer, e);
+        throw ErrorMessage.wrap(invalidHeader(buffer, e), streamId);
       }
 
-      int streamId = buffer.getShort(idx);
       idx += 2;
 
       // This throws a protocol exceptions if the opcode is unknown
@@ -519,7 +536,11 @@ public class Envelope {
         return;
       }
 
-      results.add(compressor.decompress(source));
+      try {
+        results.add(compressor.decompress(source));
+      } catch (Throwable ex) {
+        throw ErrorMessage.wrap(ex, source.header.streamId);
+      }
     }
   }
 

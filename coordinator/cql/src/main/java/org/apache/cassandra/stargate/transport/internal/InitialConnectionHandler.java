@@ -19,6 +19,7 @@
 package org.apache.cassandra.stargate.transport.internal;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.VoidChannelPromise;
@@ -109,8 +110,12 @@ public class InitialConnectionHandler extends ByteToMessageDecoder {
           }
           assert connection instanceof ServerConnection;
 
-          StartupMessage startup =
-              (StartupMessage) Message.Decoder.decodeMessage(ctx.channel(), inbound);
+          StartupMessage startup;
+          try {
+            startup = (StartupMessage) Message.Decoder.decodeMessage(ctx.channel(), inbound);
+          } catch (Throwable ex) {
+            throw ErrorMessage.wrap(ex, inbound.header.streamId);
+          }
           InetAddress remoteAddress =
               ((InetSocketAddress) ctx.channel().remoteAddress()).getAddress();
           ProtocolVersion version = inbound.header.version;
@@ -126,17 +131,21 @@ public class InitialConnectionHandler extends ByteToMessageDecoder {
           }
 
           // Cassandra {4.0.10) Patched similar to current CQL
-          CompletableFuture<? extends Message.Response> response =
-              Dispatcher.processRequest((ServerConnection) connection, startup);
+          CompletableFuture<? extends Message.Response> response;
+          try {
+            response = Dispatcher.processRequest((ServerConnection) connection, startup);
+          } catch (RuntimeException e) {
+            throw ErrorMessage.wrap(e, inbound.header.streamId);
+          }
           response.whenComplete(
               (res, error) -> {
                 Envelope outboundInternal;
                 if (error != null) {
                   logger.trace("Error processing STARTUP message", error);
-                  ErrorMessage errorMessage =
-                      ErrorMessage.fromException(Throwables.unwrapped(error));
-                  outboundInternal = errorMessage.encode(version);
-                  ctx.writeAndFlush(outboundInternal);
+                  // the pipeline's exception handler answers on the STARTUP's stream
+                  ctx.pipeline()
+                      .fireExceptionCaught(
+                          ErrorMessage.wrap(Throwables.unwrapped(error), inbound.header.streamId));
                 } else {
                   outboundInternal = res.encode(version);
                   ChannelPromise promise;
@@ -171,6 +180,7 @@ public class InitialConnectionHandler extends ByteToMessageDecoder {
                                     "Writing response to STARTUP failed, unable to configure pipeline",
                                     cause);
                                 ErrorMessage errorMessage = ErrorMessage.fromException(cause);
+                                errorMessage.setStreamId(inbound.header.streamId);
                                 Envelope errorEnvelope = errorMessage.encode(version);
                                 ChannelPromise closeChannel =
                                     AsyncChannelPromise.withListener(ctx, f -> ctx.close());
@@ -194,8 +204,12 @@ public class InitialConnectionHandler extends ByteToMessageDecoder {
                       String.format(
                           "Unexpected message %s, expecting STARTUP or OPTIONS",
                           inbound.header.type)));
+          error.setStreamId(inbound.header.streamId);
           outbound = error.encode(inbound.header.version);
-          ctx.writeAndFlush(outbound);
+          buffer.skipBytes(buffer.readableBytes());
+          // An unexpected message during initial connection setup leaves the connection in a
+          // corrupted state; send the error, then close the connection.
+          ctx.writeAndFlush(outbound).addListener(ChannelFutureListener.CLOSE);
       }
     } finally {
       inbound.release();

@@ -392,9 +392,10 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
       Envelope.Decoder.HeaderExtractionResult extracted = envelopeDecoder.extractHeader(buf);
       if (!extracted.isSuccess()) {
         // Hard fail on any decoding error as we can't trust the subsequent frames of
-        // the large message
+        // the large message. The stream id is a best-effort value read before extraction
+        // failed, so route it back where possible rather than defaulting.
         decoder.discard();
-        handleError(ProtocolException.toFatalException(extracted.error()));
+        handleError(ProtocolException.toFatalException(extracted.error()), extracted.streamId());
         return false;
       }
 

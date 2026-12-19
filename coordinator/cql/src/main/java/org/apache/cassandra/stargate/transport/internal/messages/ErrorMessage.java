@@ -422,6 +422,22 @@ public class ErrorMessage extends Message.Response {
     this.warnings = error.warnings();
   }
 
+  public static final int UNSET_STREAM_ID = Integer.MIN_VALUE;
+
+  public static final class WithStreamId {
+    public final ErrorMessage message;
+    public final int streamId;
+
+    private WithStreamId(ErrorMessage message, int streamId) {
+      this.message = message;
+      this.streamId = streamId;
+    }
+
+    public boolean hasStreamId() {
+      return streamId != UNSET_STREAM_ID;
+    }
+  }
+
   public static ErrorMessage fromException(Throwable e) {
     return fromException(e, null);
   }
@@ -433,7 +449,12 @@ public class ErrorMessage extends Message.Response {
    */
   public static ErrorMessage fromException(
       Throwable e, Predicate<Throwable> unexpectedExceptionHandler) {
-    int streamId = 0;
+    return fromExceptionWithStreamId(e, unexpectedExceptionHandler).message;
+  }
+
+  public static WithStreamId fromExceptionWithStreamId(
+      Throwable e, Predicate<Throwable> unexpectedExceptionHandler) {
+    int streamId = UNSET_STREAM_ID;
 
     // Netty will wrap exceptions during decoding in a CodecException. If the cause was one of our
     // ProtocolExceptions
@@ -453,8 +474,10 @@ public class ErrorMessage extends Message.Response {
       e = e.getCause();
     }
 
+    int messageStreamId = streamId == UNSET_STREAM_ID ? 0 : streamId;
+
     if (e instanceof PersistenceException) {
-      ErrorMessage message = new ErrorMessage((PersistenceException) e, streamId);
+      ErrorMessage message = new ErrorMessage((PersistenceException) e, messageStreamId);
       if (e instanceof ProtocolException) {
         // if the driver attempted to connect with a protocol version not supported then
         // respond with the appropiate version, see ProtocolVersion.decode()
@@ -462,14 +485,14 @@ public class ErrorMessage extends Message.Response {
         if (forcedProtocolVersion != null) message.forcedProtocolVersion = forcedProtocolVersion;
       }
       message.setTracingId(((PersistenceException) e).tracingId());
-      return message;
+      return new WithStreamId(message, streamId);
     }
 
     // Unexpected exception
     if (unexpectedExceptionHandler == null || !unexpectedExceptionHandler.apply(e))
       logger.error("Unexpected exception during request", e);
 
-    return new ErrorMessage(new ServerError(e), streamId);
+    return new WithStreamId(new ErrorMessage(new ServerError(e), messageStreamId), streamId);
   }
 
   @Override

@@ -62,8 +62,9 @@ public class ExceptionHandlers {
       if (ctx.channel().isOpen()) {
         UnexpectedChannelExceptionHandler handler =
             new UnexpectedChannelExceptionHandler(ctx.channel(), false);
-        ErrorMessage errorMessage = ErrorMessage.fromException(cause, handler);
-        Envelope response = errorMessage.encode(version);
+        ErrorMessage.WithStreamId withStreamId =
+            ErrorMessage.fromExceptionWithStreamId(cause, handler);
+        Envelope response = withStreamId.message.encode(version);
         FrameEncoder.Payload payload =
             allocator.allocate(true, CQLMessageHandler.envelopeSize(response.header));
         boolean writeInitiated = false;
@@ -72,8 +73,9 @@ public class ExceptionHandlers {
           response.release();
           payload.finish();
           ChannelPromise promise = ctx.newPromise();
-          // On protocol exception, close the channel as soon as the message has been sent
-          if (isFatal(cause)) promise.addListener(future -> ctx.close());
+          // Close the channel once sent on fatal errors or when no stream id could be recovered
+          if (isFatal(cause) || !withStreamId.hasStreamId())
+            promise.addListener(future -> ctx.close());
           writeInitiated = true;
           ctx.writeAndFlush(payload, promise);
         } finally {

@@ -206,10 +206,17 @@ class CqlTestChannel extends EmbeddedChannel {
   List<Message.Response> responses() {
     List<Message.Response> responses = new ArrayList<>();
     for (Envelope envelope : envelopes()) {
+      Envelope toRelease = envelope;
       try {
-        responses.add(Message.responseDecoder().decode(this, envelope));
+        if (!framed && envelope.header.flags.contains(Envelope.Header.Flag.COMPRESSED)) {
+          toRelease = null;
+          toRelease = Compressor.LZ4Compressor.instance.decompress(envelope);
+        }
+        responses.add(Message.responseDecoder().decode(this, toRelease));
+      } catch (Exception e) {
+        throw new RuntimeException(e);
       } finally {
-        envelope.release();
+        if (toRelease != null) toRelease.release();
       }
     }
     return responses;
