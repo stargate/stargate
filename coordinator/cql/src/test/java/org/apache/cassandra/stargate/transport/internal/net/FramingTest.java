@@ -19,14 +19,27 @@ package org.apache.cassandra.stargate.transport.internal.net;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.CRC32;
 import net.jpountz.lz4.LZ4Compressor;
 import net.jpountz.lz4.LZ4Factory;
+import org.apache.cassandra.net.FrameEncoder;
+import org.apache.cassandra.net.FrameEncoderCrc;
 import org.apache.cassandra.stargate.transport.internal.net.FrameDecoder.Frame;
+import org.apache.cassandra.utils.memory.BufferPool;
+import org.apache.cassandra.utils.memory.BufferPools;
 import org.junit.jupiter.api.Test;
 
 public class FramingTest {
@@ -74,5 +87,143 @@ public class FramingTest {
     frame.position(0);
     frame.limit(frameLength);
     return frame;
+  }
+
+  @Test
+  public void testCorruptHeaderSplitAcrossReads() {
+    FrameDecoder decoder = FrameDecoderCrc.create(GlobalBufferPoolAllocator.instance);
+    AtomicBoolean inactive = new AtomicBoolean();
+    EmbeddedChannel channel = channel(decoder, inactive);
+    List<FrameDecoder.Frame> frames = new ArrayList<>();
+    decoder.activate(frames::add);
+
+    ByteBuf frame = crcFrame();
+    // flip a bit of the header CRC
+    frame.setByte(4, frame.getByte(4) ^ 1);
+    channel.writeInbound(copy(frame, 0, 3));
+    channel.writeInbound(copy(frame, 3, frame.readableBytes() - 3));
+    frame.release();
+
+    assertThat(frames).hasSize(1);
+    assertThat(frames.get(0)).isInstanceOf(FrameDecoder.CorruptFrame.class);
+
+    channel.close();
+    assertThat(inactive.get()).isTrue();
+  }
+
+  @Test
+  public void testReadAfterDiscard() {
+    BufferPool bufferPool = BufferPools.forNetworking();
+    long usedBefore = bufferPool.usedSizeInBytes();
+    CountingAllocator allocator = new CountingAllocator();
+    FrameDecoder decoder = FrameDecoderCrc.create(allocator);
+    AtomicBoolean inactive = new AtomicBoolean();
+    EmbeddedChannel channel = channel(decoder, inactive);
+    AtomicInteger delivered = new AtomicInteger();
+    // consumes the first frame and stops, as a handler does after a fatal error in the frame's last
+    // message
+    decoder.activate(
+        frame -> {
+          delivered.incrementAndGet();
+          ((FrameDecoder.IntactFrame) frame).consume();
+          decoder.discard();
+          return false;
+        });
+
+    ByteBuf first = crcFrame();
+    ByteBuf second = crcFrame();
+    // two reads in one read loop
+    channel.writeInbound(
+        copy(first, 0, first.readableBytes()), copy(second, 0, second.readableBytes()));
+    first.release();
+    second.release();
+
+    assertThat(delivered.get()).isEqualTo(1);
+    assertThat(bufferPool.usedSizeInBytes()).isLessThanOrEqualTo(usedBefore);
+    channel.close();
+    assertThat(inactive.get()).isTrue();
+    assertThat(allocator.released.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void testDiscardAfterDeferredClose() throws IOException {
+    CountingAllocator allocator = new CountingAllocator();
+    FrameDecoder decoder = FrameDecoderCrc.create(allocator);
+    EmbeddedChannel channel = channel(decoder, new AtomicBoolean());
+    AtomicInteger deliveries = new AtomicInteger();
+    // pauses on the first delivery, then discards on the next, as a handler does after a fatal
+    // error
+    decoder.activate(
+        frame -> {
+          if (deliveries.getAndIncrement() > 0) decoder.discard();
+          return false;
+        });
+
+    ByteBuf frame = crcFrame();
+    channel.writeInbound(copy(frame, 0, frame.readableBytes()));
+    frame.release();
+    channel.close();
+    assertThat(allocator.released.get()).isEqualTo(0);
+
+    decoder.reactivate();
+    assertThat(allocator.released.get()).isEqualTo(1);
+    assertThat(deliveries.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void testReactivateAfterDiscard() throws IOException {
+    CountingAllocator allocator = new CountingAllocator();
+    FrameDecoder decoder = FrameDecoderCrc.create(allocator);
+    EmbeddedChannel channel = channel(decoder, new AtomicBoolean());
+    decoder.activate(
+        frame -> {
+          ((FrameDecoder.IntactFrame) frame).consume();
+          return false;
+        });
+
+    ByteBuf frame = crcFrame();
+    channel.writeInbound(copy(frame, 0, frame.readableBytes()));
+    frame.release();
+    decoder.discard();
+    channel.close();
+    assertThat(allocator.released.get()).isEqualTo(1);
+
+    decoder.reactivate();
+    // stays inactive, as reactivating an active decoder throws
+    decoder.reactivate();
+    assertThat(allocator.released.get()).isEqualTo(1);
+  }
+
+  private static class CountingAllocator extends BufferPoolAllocator {
+    final AtomicInteger released = new AtomicInteger();
+
+    @Override
+    void release() {
+      released.incrementAndGet();
+    }
+  }
+
+  private static EmbeddedChannel channel(FrameDecoder decoder, AtomicBoolean inactive) {
+    return new EmbeddedChannel(
+        decoder,
+        new ChannelInboundHandlerAdapter() {
+          @Override
+          public void channelInactive(ChannelHandlerContext ctx) {
+            inactive.set(true);
+          }
+        });
+  }
+
+  private static ByteBuf crcFrame() {
+    FrameEncoder.Payload payload = FrameEncoderCrc.instance.allocator().allocate(true, 32);
+    payload.buffer.put(new byte[32]);
+    payload.finish();
+    EmbeddedChannel encoder = new EmbeddedChannel(FrameEncoderCrc.instance);
+    encoder.writeOutbound(payload);
+    return encoder.readOutbound();
+  }
+
+  private static ByteBuf copy(ByteBuf from, int index, int length) {
+    return GlobalBufferPoolAllocator.instance.directBuffer(length).writeBytes(from, index, length);
   }
 }

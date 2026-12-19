@@ -76,7 +76,8 @@ abstract class FrameDecoderWith8bHeader extends FrameDecoder {
         long header = readHeader(stash, 0);
         CorruptFrame c = verifyHeader(header);
         if (c != null) {
-          discard();
+          allocator.put(stash);
+          stash = null;
           into.add(c);
           return;
         }

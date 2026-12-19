@@ -144,6 +144,7 @@ public class PreV5Handlers {
               channelPayloadBytesInFlight,
               endpointPayloadTracker.toString(),
               request);
+          request.getSource().release();
           throw ErrorMessage.wrap(
               new OverloadedException(
                   "Server is in overloaded state. Cannot accept more requests at this point"),
@@ -237,10 +238,8 @@ public class PreV5Handlers {
         ErrorMessage errorMessage = ErrorMessage.fromException(cause, handler);
         ChannelFuture future = ctx.writeAndFlush(errorMessage.encode(getConnectionVersion(ctx)));
         // On protocol exception, close the channel as soon as the message have been sent.
-        // Most cases of PE are wrapped so the type check below is expected to fail more often than
-        // not.
-        // At this moment Fatal exceptions are not thrown in v4, but just as a precaustion we check
-        // for them here
+        // Most cases of PE are wrapped and not fatal, so the check below is expected to fail more
+        // often than not.
         if (isFatal(cause)) future.addListener((ChannelFutureListener) f -> ctx.close());
       }
       if (Throwables.anyCauseMatches(cause, t -> t instanceof ProtocolException)) {
@@ -267,9 +266,11 @@ public class PreV5Handlers {
 
     private static boolean isFatal(Throwable cause) {
       return cause
-          instanceof
-          ProtocolException; // this matches previous versions which didn't annotate exceptions as
-      // fatal or not
+              instanceof
+              ProtocolException // this matches previous versions which didn't annotate exceptions
+          // as fatal or not
+          || Throwables.anyCauseMatches(
+              cause, t -> t instanceof ProtocolException && ((ProtocolException) t).isFatal());
     }
   }
 

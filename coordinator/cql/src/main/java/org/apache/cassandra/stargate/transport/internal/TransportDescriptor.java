@@ -1,5 +1,6 @@
 package org.apache.cassandra.stargate.transport.internal;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
@@ -22,6 +23,9 @@ public class TransportDescriptor {
   private static Config conf = new Config();
 
   private static InetAddress rpcAddress;
+
+  private static volatile long nativeTransportMaxMessageSizeInBytes;
+  private static volatile boolean nativeTransportMaxMessageSizeConfiguredExplicitly;
 
   private enum ByteUnit {
     KIBI_BYTES(2048 * 1024, 1024),
@@ -107,6 +111,29 @@ public class TransportDescriptor {
           Runtime.getRuntime().maxMemory() / 40;
     }
 
+    if (conf.native_transport_max_message_size_in_bytes == null) {
+      nativeTransportMaxMessageSizeConfiguredExplicitly = false;
+      conf.native_transport_max_message_size_in_bytes =
+          calculateDefaultNativeTransportMaxMessageSizeInBytes();
+    } else {
+      nativeTransportMaxMessageSizeConfiguredExplicitly = true;
+      long maxCqlMessageSize = conf.native_transport_max_message_size_in_bytes;
+      if (maxCqlMessageSize < 0)
+        throw new ConfigurationException(
+            "native_transport_max_message_size_in_bytes must not be negative", false);
+
+      if (maxCqlMessageSize > conf.native_transport_max_concurrent_requests_in_bytes)
+        throw new ConfigurationException(
+            "native_transport_max_message_size_in_bytes must not exceed native_transport_max_concurrent_requests_in_bytes",
+            false);
+
+      if (maxCqlMessageSize > conf.native_transport_max_concurrent_requests_in_bytes_per_ip)
+        throw new ConfigurationException(
+            "native_transport_max_message_size_in_bytes must not exceed native_transport_max_concurrent_requests_in_bytes_per_ip",
+            false);
+    }
+    nativeTransportMaxMessageSizeInBytes = conf.native_transport_max_message_size_in_bytes;
+
     // native transport encryption options
     if (conf.client_encryption_options != null) {
       conf.client_encryption_options.applyConfig();
@@ -168,6 +195,11 @@ public class TransportDescriptor {
   public static void setNativeTransportMaxConcurrentRequestsInBytes(
       long maxConcurrentRequestsInBytes) {
     conf.native_transport_max_concurrent_requests_in_bytes = maxConcurrentRequestsInBytes;
+    long newNativeTransportMaxMessageSizeInBytes =
+        nativeTransportMaxMessageSizeConfiguredExplicitly
+            ? Math.min(maxConcurrentRequestsInBytes, getNativeTransportMaxMessageSizeInBytes())
+            : calculateDefaultNativeTransportMaxMessageSizeInBytes();
+    setNativeTransportMaxMessageSizeInBytes(newNativeTransportMaxMessageSizeInBytes);
   }
 
   public static long getNativeTransportMaxConcurrentRequestsInBytesPerIp() {
@@ -177,6 +209,31 @@ public class TransportDescriptor {
   public static void setNativeTransportMaxConcurrentRequestsInBytesPerIp(
       long maxConcurrentRequestsInBytes) {
     conf.native_transport_max_concurrent_requests_in_bytes_per_ip = maxConcurrentRequestsInBytes;
+    long newNativeTransportMaxMessageSizeInBytes =
+        nativeTransportMaxMessageSizeConfiguredExplicitly
+            ? Math.min(maxConcurrentRequestsInBytes, getNativeTransportMaxMessageSizeInBytes())
+            : calculateDefaultNativeTransportMaxMessageSizeInBytes();
+    setNativeTransportMaxMessageSizeInBytes(newNativeTransportMaxMessageSizeInBytes);
+  }
+
+  public static long getNativeTransportMaxMessageSizeInBytes() {
+    // the value of native_transport_max_message_size_in_bytes is cached
+    // to avoid an unboxing during a parsing of each incoming CQL message
+    return nativeTransportMaxMessageSizeInBytes;
+  }
+
+  @VisibleForTesting
+  public static void setNativeTransportMaxMessageSizeInBytes(long maxMessageSizeInBytes) {
+    conf.native_transport_max_message_size_in_bytes = maxMessageSizeInBytes;
+    nativeTransportMaxMessageSizeInBytes = maxMessageSizeInBytes;
+  }
+
+  private static long calculateDefaultNativeTransportMaxMessageSizeInBytes() {
+    return Math.min(
+        getNativeTransportMaxFrameSize(),
+        Math.min(
+            conf.native_transport_max_concurrent_requests_in_bytes,
+            conf.native_transport_max_concurrent_requests_in_bytes_per_ip));
   }
 
   public static long getNativeTransportMaxConcurrentConnections() {

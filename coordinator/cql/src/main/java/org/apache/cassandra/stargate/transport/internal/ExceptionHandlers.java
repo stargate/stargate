@@ -96,6 +96,9 @@ public class ExceptionHandlers {
               TimeUnit.MINUTES,
               "Protocol exception with client networking: " + cause.getMessage());
         }
+      } else if (Throwables.anyCauseMatches(
+          cause, t -> t instanceof OversizedCQLMessageException)) {
+        NoSpamLogger.log(logger, NoSpamLogger.Level.INFO, 1, TimeUnit.MINUTES, cause.getMessage());
       } else if (Throwables.anyCauseMatches(cause, t -> t instanceof Errors.NativeIoException)) {
         ClientMetrics.instance.markUnknownException();
         logger.trace("Native exception in client networking", cause);

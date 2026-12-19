@@ -88,6 +88,14 @@ native_transport_allow_older_protocols: true
 # Idle connection timeouts are disabled by default.
 # native_transport_idle_timeout_in_ms: 60000
 
+# The maximum size of a single V5 native protocol request body in bytes.
+# Must be non-negative and no greater than native_transport_max_concurrent_requests_in_bytes
+# or native_transport_max_concurrent_requests_in_bytes_per_ip.
+# Defaults to the smallest of native_transport_max_frame_size_in_mb,
+# native_transport_max_concurrent_requests_in_bytes, and
+# native_transport_max_concurrent_requests_in_bytes_per_ip.
+# native_transport_max_message_size_in_bytes:
+
 # Configure client-to-server encryption.
 #
 # **NOTE** this default configuration is an insecure configuration. If you need to

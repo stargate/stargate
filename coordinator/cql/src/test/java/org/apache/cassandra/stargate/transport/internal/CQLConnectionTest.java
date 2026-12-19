@@ -17,18 +17,29 @@
  */
 package org.apache.cassandra.stargate.transport.internal;
 
+import static org.apache.cassandra.stargate.transport.internal.CqlTestChannel.MAX_FRAMED_PAYLOAD_SIZE;
+import static org.apache.cassandra.stargate.transport.internal.CqlTestChannel.PEER;
+import static org.apache.cassandra.stargate.transport.internal.CqlTestChannel.bytes;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.ReferenceCountUtil;
+import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import org.apache.cassandra.net.FrameEncoderCrc;
+import org.apache.cassandra.net.ResourceLimits;
 import org.apache.cassandra.stargate.exceptions.InvalidRequestException;
 import org.apache.cassandra.stargate.exceptions.OverloadedException;
 import org.apache.cassandra.stargate.transport.ProtocolException;
@@ -42,6 +53,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 public class CQLConnectionTest {
+  private static final int LARGE_MESSAGE_SIZE = MAX_FRAMED_PAYLOAD_SIZE + 1024;
+  private static final int HELD_REQUEST_SIZE = 1000;
+
   @BeforeEach
   public void setup() {
     CqlTestChannel.configure();
@@ -184,6 +198,370 @@ public class CQLConnectionTest {
       configurator.releaseAll();
       channel.close();
     }
+  }
+
+  @Test
+  public void releasesStartupAllocationWhenStartupIsRejected() throws Exception {
+    // no other test connects from this address
+    InetAddress peer = InetAddress.getByName("127.0.0.2");
+    ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(peer);
+    try {
+      CqlTestChannel channel = new CqlTestChannel(peer, new HoldingConfigurator());
+      Map<String, String> options = CqlTestChannel.startupOptions();
+      options.put(StartupMessage.COMPRESSION, "unknown");
+      assertThat(channel.startup(ProtocolVersion.V5, options)).isInstanceOf(ErrorMessage.class);
+      channel.close();
+      assertThat(allocator.endpointUsing()).isEqualTo(0);
+      assertThat(allocator.globallyUsing()).isEqualTo(0);
+
+      // releasing the last reference removes the allocator, so the next lookup creates a new one
+      allocator.release();
+      ClientResourceLimits.Allocator released = allocator;
+      allocator = null;
+      ClientResourceLimits.Allocator next = ClientResourceLimits.getAllocatorForEndpoint(peer);
+      next.release();
+      assertThat(next).isNotSameAs(released);
+    } finally {
+      if (allocator != null) allocator.release();
+    }
+  }
+
+  @Test
+  public void releasesStartupAllocationWhenResponseWriteFails() throws Exception {
+    // no other test connects from this address
+    InetAddress peer = InetAddress.getByName("127.0.0.3");
+    ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(peer);
+    try {
+      CqlTestChannel channel = new CqlTestChannel(peer, new HoldingConfigurator());
+      channel
+          .pipeline()
+          .addFirst(
+              new ChannelOutboundHandlerAdapter() {
+                @Override
+                public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                  ReferenceCountUtil.release(msg);
+                  promise.setFailure(new IOException("Connection reset by peer"));
+                }
+              });
+      Envelope startup =
+          new StartupMessage(CqlTestChannel.startupOptions()).encode(ProtocolVersion.V5);
+      channel.sendUnframed(startup);
+
+      assertThat(channel.isOpen()).isFalse();
+      assertThat(allocator.endpointUsing()).isEqualTo(0);
+
+      // releasing the last reference removes the allocator, so the next lookup creates a new one
+      allocator.release();
+      ClientResourceLimits.Allocator released = allocator;
+      allocator = null;
+      ClientResourceLimits.Allocator next = ClientResourceLimits.getAllocatorForEndpoint(peer);
+      next.release();
+      assertThat(next).isNotSameAs(released);
+    } finally {
+      if (allocator != null) allocator.release();
+    }
+  }
+
+  @Test
+  public void testEnvelopeBodyLongerThanFrame() throws Exception {
+    // the body length of the envelope is one byte more than its frame holds
+    testInvalidEnvelope(
+        b -> b.putInt(5, b.getInt(5) + 1),
+        100,
+        "Invalid value for envelope header body length field");
+  }
+
+  @Test
+  public void testInvalidEnvelopeHeaderWithBodyLongerThanFrame() throws Exception {
+    testInvalidEnvelope(
+        b -> {
+          b.put(4, (byte) 99);
+          b.putInt(5, Integer.MAX_VALUE);
+        },
+        100,
+        "Unknown opcode 99");
+  }
+
+  @Test
+  public void testUnknownOpcodeWithHighBitSet() throws Exception {
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = startedChannel(configurator);
+    ByteBuffer bytes = bytes(options(1, 100));
+    bytes.put(4, (byte) 0x80);
+    channel.sendFrame(true, bytes);
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(((ErrorMessage) responses.get(0)).error)
+        .isInstanceOf(ProtocolException.class)
+        .hasMessageContaining("Unknown opcode 128");
+    assertThat(channel.isOpen()).isTrue();
+    channel.close();
+  }
+
+  @Test
+  public void testIncompleteEnvelopeHeader() throws Exception {
+    CqlTestChannel channel = startedChannel(new HoldingConfigurator());
+    channel.sendFrame(true, ByteBuffer.wrap(new byte[] {5, 0, 0, 1, 5}));
+    assertFatalError(channel, "Incomplete envelope header");
+  }
+
+  @Test
+  public void testEnvelopeBodyShorterThanFirstFrameOfLargeMessage() throws Exception {
+    // the envelope ends within the first of its two frames
+    testInvalidEnvelope(b -> b.putInt(5, 100), LARGE_MESSAGE_SIZE, "its first frame holds");
+  }
+
+  @Test
+  public void testEnvelopeBodyShorterThanFramesOfLargeMessage() throws Exception {
+    // the envelope ends one byte before the end of its second and last frame
+    testInvalidEnvelope(
+        b -> b.putInt(5, b.getInt(5) - 1),
+        LARGE_MESSAGE_SIZE,
+        "Invalid frame of a multi-frame envelope");
+  }
+
+  @Test
+  public void testLargeMessageWaitsForCapacityWithoutThrowOnOverload() throws Exception {
+    long endpointLimit = ClientResourceLimits.getEndpointLimit();
+    int queueCapacity = TransportDescriptor.getNativeTransportReceiveQueueCapacityInBytes();
+    // a V5 connection takes capacity from the endpoint once its own queue is full
+    TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(0);
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = startedChannel(configurator);
+    ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(PEER);
+    try {
+      channel.send(options(1, HELD_REQUEST_SIZE));
+      CqlTestChannel.Held held = configurator.held.poll();
+      assertThat(held).isNotNull();
+
+      // the large request fits within the endpoint limit only once the held request is released
+      ClientResourceLimits.setEndpointLimit(LARGE_MESSAGE_SIZE + HELD_REQUEST_SIZE / 2);
+      channel.send(options(2, LARGE_MESSAGE_SIZE));
+      assertThat(configurator.held).isEmpty();
+      assertThat(allocator.endpointUsing()).isEqualTo(HELD_REQUEST_SIZE);
+
+      held.release();
+      channel.runPendingTasks();
+      CqlTestChannel.Held large = configurator.held.poll();
+      assertThat(large).isNotNull();
+      assertThat(large.request.getStreamId()).isEqualTo(2);
+      assertThat(allocator.endpointUsing()).isEqualTo(LARGE_MESSAGE_SIZE);
+      large.release();
+      assertThat(allocator.endpointUsing()).isEqualTo(0);
+      assertThat(channel.responses()).isEmpty();
+    } finally {
+      ClientResourceLimits.setEndpointLimit(endpointLimit);
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(queueCapacity);
+      configurator.releaseAll();
+      channel.close();
+      allocator.release();
+    }
+  }
+
+  @Test
+  public void testTooBigLargeMessageIsRejected() throws Exception {
+    long maxMessageSize = TransportDescriptor.getNativeTransportMaxMessageSizeInBytes();
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = startedChannel(configurator);
+    ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(PEER);
+    try {
+      TransportDescriptor.setNativeTransportMaxMessageSizeInBytes(LARGE_MESSAGE_SIZE - 1);
+      channel.send(options(2, LARGE_MESSAGE_SIZE));
+
+      assertThat(configurator.held).isEmpty();
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      ErrorMessage error = (ErrorMessage) responses.get(0);
+      assertThat(error.getStreamId()).isEqualTo(2);
+      assertThat(error.error).isInstanceOf(InvalidRequestException.class);
+      assertThat(error.error.getMessage())
+          .contains("exceeds allowed maximum of " + (LARGE_MESSAGE_SIZE - 1));
+      assertThat(allocator.endpointUsing()).isEqualTo(0);
+      assertThat(channel.isOpen()).isTrue();
+    } finally {
+      TransportDescriptor.setNativeTransportMaxMessageSizeInBytes(maxMessageSize);
+      configurator.releaseAll();
+      channel.close();
+      allocator.release();
+    }
+  }
+
+  @Test
+  public void testLargeMessageOverloadedOnBytesInFlightReleasesNoCapacity() throws Exception {
+    int queueCapacity = TransportDescriptor.getNativeTransportReceiveQueueCapacityInBytes();
+    TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(0);
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = new CqlTestChannel(configurator);
+    ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(PEER);
+    ResourceLimits.Limit endpoint =
+        new ClientResourceLimits.ResourceProvider.Default(allocator).endpointLimit();
+    long endpointLimit = endpoint.limit();
+    try {
+      Map<String, String> options = CqlTestChannel.startupOptions();
+      options.put(StartupMessage.THROW_ON_OVERLOAD, "1");
+      assertThat(channel.startup(ProtocolVersion.V5, options).type).isEqualTo(Message.Type.READY);
+      channel.send(options(1, HELD_REQUEST_SIZE));
+      CqlTestChannel.Held held = configurator.held.poll();
+      assertThat(held).isNotNull();
+
+      endpoint.setLimit(HELD_REQUEST_SIZE + 1);
+      channel.send(options(2, LARGE_MESSAGE_SIZE));
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      assertThat(((ErrorMessage) responses.get(0)).error).isInstanceOf(OverloadedException.class);
+      assertThat(allocator.endpointUsing()).isEqualTo(HELD_REQUEST_SIZE);
+
+      held.release();
+      assertThat(allocator.endpointUsing()).isEqualTo(0);
+    } finally {
+      endpoint.setLimit(endpointLimit);
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(queueCapacity);
+      configurator.releaseAll();
+      channel.close();
+      allocator.release();
+    }
+  }
+
+  @Test
+  public void testUnknownOpcodeClosesConnection() throws Exception {
+    // a V4 header with opcode 99
+    testInvalidHeaderClosesConnection(4, 0, 0, 1, 99, 0, 0, 0, 0);
+  }
+
+  @Test
+  public void testResponseOpcodeInRequestClosesConnection() throws Exception {
+    // a V4 header with the opcode of RESULT
+    testInvalidHeaderClosesConnection(4, 0, 0, 1, Message.Type.RESULT.opcode, 0, 0, 0, 0);
+  }
+
+  @Test
+  public void testOversizedSingleFrameV5RequestIsRefused() throws Exception {
+    for (boolean throwOnOverload : new boolean[] {false, true}) {
+      long endpointLimit = ClientResourceLimits.getEndpointLimit();
+      int queueCapacity = TransportDescriptor.getNativeTransportReceiveQueueCapacityInBytes();
+      HoldingConfigurator configurator = new HoldingConfigurator();
+      CqlTestChannel channel = new CqlTestChannel(configurator);
+      try {
+        TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(0);
+        Map<String, String> options = CqlTestChannel.startupOptions();
+        if (throwOnOverload) options.put(StartupMessage.THROW_ON_OVERLOAD, "1");
+        assertThat(channel.startup(ProtocolVersion.V5, options).type).isEqualTo(Message.Type.READY);
+        ClientResourceLimits.setEndpointLimit(50);
+
+        channel.send(options(1, 100));
+        List<Message.Response> responses = channel.responses();
+        assertThat(responses).hasSize(1);
+        assertThat(responses.get(0).getStreamId()).isEqualTo(1);
+        assertThat(((ErrorMessage) responses.get(0)).error)
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("exceeds allowed maximum");
+        assertThat(configurator.held).isEmpty();
+        assertThat(ClientResourceLimits.getCurrentGlobalUsage()).isEqualTo(0);
+
+        // connection remains usable for requests within the limit
+        channel.send(options(2, 10));
+        assertThat(configurator.held).hasSize(1);
+        configurator.releaseAll();
+      } finally {
+        ClientResourceLimits.setEndpointLimit(endpointLimit);
+        TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(queueCapacity);
+        configurator.releaseAll();
+        channel.close();
+      }
+    }
+  }
+
+  @Test
+  public void testFirstFrameHoldingMoreThanEnvelopeClosesConnection() throws Exception {
+    // first frame of a non-self-contained envelope holds more bytes than its declared body
+    CqlTestChannel channel = startedChannel(new HoldingConfigurator());
+    ByteBuffer envelope = bytes(options(1, 100));
+    ByteBuffer padded = ByteBuffer.allocate(envelope.remaining() + 1);
+    padded.put(envelope).put((byte) 0).flip();
+    channel.sendFrame(false, padded);
+    assertFatalError(channel, "Invalid value for envelope header body length field");
+  }
+
+  @Test
+  public void testCloseDuringMultiFrameRequestReleasesCapacity() throws Exception {
+    int queueCapacity = TransportDescriptor.getNativeTransportReceiveQueueCapacityInBytes();
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = new CqlTestChannel(configurator);
+    try {
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(0);
+      assertThat(channel.startup(ProtocolVersion.V5).type).isEqualTo(Message.Type.READY);
+      channel.send(options(1, HELD_REQUEST_SIZE));
+      assertThat(ClientResourceLimits.getCurrentGlobalUsage()).isEqualTo(HELD_REQUEST_SIZE);
+
+      ByteBuffer bytes = bytes(options(2, MAX_FRAMED_PAYLOAD_SIZE + 100));
+      ByteBuffer first = bytes.duplicate();
+      first.limit(MAX_FRAMED_PAYLOAD_SIZE);
+      channel.sendFrame(false, first);
+      assertThat(ClientResourceLimits.getCurrentGlobalUsage())
+          .isEqualTo(HELD_REQUEST_SIZE + MAX_FRAMED_PAYLOAD_SIZE + 100);
+
+      channel.close();
+      assertThat(ClientResourceLimits.getCurrentGlobalUsage()).isEqualTo(HELD_REQUEST_SIZE);
+      configurator.releaseAll();
+      assertThat(ClientResourceLimits.getCurrentGlobalUsage()).isEqualTo(0);
+    } finally {
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(queueCapacity);
+      configurator.releaseAll();
+      channel.close();
+    }
+  }
+
+  @Test
+  public void testUnsupportedVersionClosesConnection() throws Exception {
+    // version 7 is not supported
+    testInvalidHeaderClosesConnection(7, 0, 0, 1, Message.Type.OPTIONS.opcode, 0, 0, 0, 0);
+  }
+
+  private void testInvalidHeaderClosesConnection(int... header) throws Exception {
+    CqlTestChannel channel = new CqlTestChannel();
+    channel.startup(ProtocolVersion.V4);
+    byte[] bytes = new byte[header.length + 100];
+    for (int i = 0; i < header.length; i++) bytes[i] = (byte) header[i];
+    // the bytes after the header are not processed
+    Envelope options = options(2, 0, ProtocolVersion.V4);
+    ByteBuffer optionsBytes = bytes(options);
+    optionsBytes.get(bytes, header.length, optionsBytes.remaining());
+    channel.writeInbound(Unpooled.wrappedBuffer(bytes));
+    channel.runPendingTasks();
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(((ErrorMessage) responses.get(0)).error).isInstanceOf(ProtocolException.class);
+    assertThat(channel.isOpen()).isFalse();
+  }
+
+  private void testInvalidEnvelope(Consumer<ByteBuffer> mutator, int bodySize, String error)
+      throws Exception {
+    CqlTestChannel channel = startedChannel(new HoldingConfigurator());
+    ByteBuffer bytes = bytes(options(1, bodySize));
+    mutator.accept(bytes);
+    if (bytes.remaining() <= MAX_FRAMED_PAYLOAD_SIZE) {
+      channel.sendFrame(true, bytes);
+    } else {
+      while (bytes.hasRemaining() && channel.isOpen()) {
+        ByteBuffer slice = bytes.duplicate();
+        slice.limit(slice.position() + Math.min(MAX_FRAMED_PAYLOAD_SIZE, bytes.remaining()));
+        bytes.position(slice.limit());
+        channel.sendFrame(false, slice);
+      }
+    }
+    assertFatalError(channel, error);
+  }
+
+  private static void assertFatalError(CqlTestChannel channel, String error) {
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(((ErrorMessage) responses.get(0)).error)
+        .isInstanceOf(ProtocolException.class)
+        .hasMessageContaining(error);
+    assertThat(channel.isOpen()).isFalse();
+    assertThat(ClientResourceLimits.getCurrentGlobalUsage()).isEqualTo(0);
   }
 
   static double protocolExceptions() {
