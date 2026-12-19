@@ -66,6 +66,7 @@ public class ExceptionHandlers {
         Envelope response = errorMessage.encode(version);
         FrameEncoder.Payload payload =
             allocator.allocate(true, CQLMessageHandler.envelopeSize(response.header));
+        boolean writeInitiated = false;
         try {
           response.encodeInto(payload.buffer);
           response.release();
@@ -73,9 +74,10 @@ public class ExceptionHandlers {
           ChannelPromise promise = ctx.newPromise();
           // On protocol exception, close the channel as soon as the message has been sent
           if (isFatal(cause)) promise.addListener(future -> ctx.close());
+          writeInitiated = true;
           ctx.writeAndFlush(payload, promise);
         } finally {
-          payload.release();
+          if (!writeInitiated) payload.release();
           // Cassandra {4.0.10} Patched for stargate
           // JVMStabilityInspector.inspectThrowable(cause);
         }
