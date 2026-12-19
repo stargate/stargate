@@ -40,11 +40,14 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import org.apache.cassandra.net.FrameEncoder;
 import org.apache.cassandra.net.FrameEncoderCrc;
+import org.apache.cassandra.net.FrameEncoderLZ4;
 import org.apache.cassandra.stargate.config.EncryptionOptions;
 import org.apache.cassandra.stargate.metrics.ClientMetrics;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.stargate.transport.internal.messages.ReadyMessage;
 import org.apache.cassandra.stargate.transport.internal.messages.StartupMessage;
+import org.apache.cassandra.stargate.transport.internal.net.FrameDecoder;
+import org.apache.cassandra.stargate.transport.internal.net.FrameDecoderLZ4;
 import org.apache.cassandra.stargate.transport.internal.net.GlobalBufferPoolAllocator;
 
 /**
@@ -59,6 +62,7 @@ class CqlTestChannel extends EmbeddedChannel {
   private final InetSocketAddress remoteAddress;
   private final Persistence persistence;
   private boolean framed;
+  private boolean lz4;
 
   CqlTestChannel() throws Exception {
     this(PEER, new PipelineConfigurator(false, false, false, UNENCRYPTED, () -> v -> true));
@@ -136,6 +140,7 @@ class CqlTestChannel extends EmbeddedChannel {
       throw new AssertionError("Expected one response to STARTUP, got " + responses);
     Message.Response response = responses.get(0);
     framed = version.isGreaterOrEqualTo(ProtocolVersion.V5) && response.type == Message.Type.READY;
+    lz4 = framed && "lz4".equalsIgnoreCase(options.get(StartupMessage.COMPRESSION));
     return response;
   }
 
@@ -147,7 +152,7 @@ class CqlTestChannel extends EmbeddedChannel {
 
   /** Writes the payload in one V5 frame. */
   void sendFrame(boolean isSelfContained, ByteBuffer bytes) {
-    writeInbound(frame(isSelfContained, bytes));
+    writeInbound(frame(isSelfContained, bytes, lz4));
     runPendingTasks();
   }
 
@@ -167,11 +172,16 @@ class CqlTestChannel extends EmbeddedChannel {
   }
 
   static ByteBuf frame(boolean isSelfContained, ByteBuffer bytes) {
+    return frame(isSelfContained, bytes, false);
+  }
+
+  static ByteBuf frame(boolean isSelfContained, ByteBuffer bytes, boolean lz4) {
+    FrameEncoder encoderHandler = lz4 ? FrameEncoderLZ4.fastInstance : FrameEncoderCrc.instance;
     FrameEncoder.Payload payload =
-        FrameEncoderCrc.instance.allocator().allocate(isSelfContained, bytes.remaining());
+        encoderHandler.allocator().allocate(isSelfContained, bytes.remaining());
     payload.buffer.put(bytes);
     payload.finish();
-    EmbeddedChannel encoder = new EmbeddedChannel(FrameEncoderCrc.instance);
+    EmbeddedChannel encoder = new EmbeddedChannel(encoderHandler);
     encoder.writeOutbound(payload);
     ByteBuf frame = encoder.readOutbound();
     // the channel reads into buffers of the pool's allocator
@@ -216,7 +226,27 @@ class CqlTestChannel extends EmbeddedChannel {
         buf.release();
       }
 
-      if (framed) {
+      if (framed && lz4) {
+        envelopeBytes = Unpooled.buffer();
+        if (written.isReadable()) {
+          ByteBuf dest = envelopeBytes;
+          FrameDecoderLZ4 frameDecoder = FrameDecoderLZ4.fast(GlobalBufferPoolAllocator.instance);
+          EmbeddedChannel decoderChannel = new EmbeddedChannel(frameDecoder);
+          frameDecoder.activate(
+              f -> {
+                FrameDecoder.IntactFrame intact = (FrameDecoder.IntactFrame) f;
+                dest.writeBytes(intact.contents.get());
+                intact.consume();
+                return true;
+              });
+          ByteBuf pooled =
+              GlobalBufferPoolAllocator.instance
+                  .directBuffer(written.readableBytes())
+                  .writeBytes(written);
+          decoderChannel.writeInbound(pooled);
+          decoderChannel.close();
+        }
+      } else if (framed) {
         envelopeBytes = Unpooled.buffer();
         while (written.isReadable()) {
           int header3b =

@@ -34,6 +34,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
@@ -420,6 +421,68 @@ public class CQLConnectionTest {
       configurator.releaseAll();
       channel.close();
       allocator.release();
+    }
+  }
+
+  @Test
+  public void releaseLargeMessageBuffers() throws Exception {
+    releaseLargeMessageBuffers(false);
+    releaseLargeMessageBuffers(true);
+  }
+
+  private void releaseLargeMessageBuffers(boolean lz4) throws Exception {
+    BufferPool bufferPool = BufferPools.forNetworking();
+    long initialUsedSize = bufferPool.usedSizeInBytes();
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = new CqlTestChannel(configurator);
+    try {
+      Map<String, String> options = CqlTestChannel.startupOptions();
+      if (lz4) options.put(StartupMessage.COMPRESSION, "lz4");
+      assertThat(channel.startup(ProtocolVersion.V5, options).type).isEqualTo(Message.Type.READY);
+      for (int i = 0; i < 8; i++) channel.send(options(i, MAX_FRAMED_PAYLOAD_SIZE * 3 / 2));
+      assertThat(configurator.held).hasSize(8);
+      configurator.releaseAll();
+      assertThat(bufferPool.usedSizeInBytes()).isLessThanOrEqualTo(initialUsedSize);
+    } finally {
+      configurator.releaseAll();
+      channel.close();
+    }
+  }
+
+  @Test
+  public void releaseMalformedLargeMessageBuffers() throws Exception {
+    releaseMalformedLargeMessageBuffers(false);
+    releaseMalformedLargeMessageBuffers(true);
+  }
+
+  private void releaseMalformedLargeMessageBuffers(boolean lz4) throws Exception {
+    BufferPool bufferPool = BufferPools.forNetworking();
+    long initialUsedSize = bufferPool.usedSizeInBytes();
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = new CqlTestChannel(configurator);
+    try {
+      Map<String, String> options = CqlTestChannel.startupOptions();
+      if (lz4) options.put(StartupMessage.COMPRESSION, "lz4");
+      assertThat(channel.startup(ProtocolVersion.V5, options).type).isEqualTo(Message.Type.READY);
+      // the body of a QUERY that can't be decoded
+      byte[] body = new byte[MAX_FRAMED_PAYLOAD_SIZE * 3 / 2];
+      Arrays.fill(body, (byte) 0xFF);
+      channel.send(
+          Envelope.create(
+              Message.Type.QUERY,
+              1,
+              ProtocolVersion.V5,
+              EnumSet.noneOf(Envelope.Header.Flag.class),
+              Unpooled.wrappedBuffer(body)));
+
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      assertThat(responses.get(0)).isInstanceOf(ErrorMessage.class);
+      assertThat(configurator.held).isEmpty();
+      assertThat(bufferPool.usedSizeInBytes()).isLessThanOrEqualTo(initialUsedSize);
+    } finally {
+      configurator.releaseAll();
+      channel.close();
     }
   }
 
