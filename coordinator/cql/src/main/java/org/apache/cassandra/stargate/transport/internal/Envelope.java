@@ -173,18 +173,30 @@ public class Envelope {
   }
 
   public static class Decoder extends ByteToMessageDecoder {
-    private static final int MAX_TOTAL_LENGTH =
-        TransportDescriptor.getNativeTransportMaxFrameSize();
+    private final long maxTotalLength;
+    private final long maxStartupTotalLength;
 
     private boolean discardingTooLongMessage;
     private long tooLongTotalLength;
+    private long tooLongMaxLength;
+    private Message.Type tooLongType;
     private long bytesToDiscard;
     private int tooLongStreamId;
     private boolean discardingAfterInvalidHeader;
     private final IntPredicate protocolFilter;
 
     public Decoder(IntPredicate protocolFilter) {
+      this(protocolFilter, TransportDescriptor.getNativeTransportMaxFrameSize());
+    }
+
+    public Decoder(IntPredicate protocolFilter, long maxTotalLength) {
+      this(protocolFilter, maxTotalLength, maxTotalLength);
+    }
+
+    public Decoder(IntPredicate protocolFilter, long maxTotalLength, long maxStartupTotalLength) {
       this.protocolFilter = protocolFilter;
+      this.maxTotalLength = maxTotalLength;
+      this.maxStartupTotalLength = maxStartupTotalLength;
     }
 
     /**
@@ -249,6 +261,16 @@ public class Envelope {
                 protocolFilter);
         decodedFlags = decodeFlags(version, flags);
         type = Message.Type.fromOpcode(opcode, direction);
+        long totalLength = Header.LENGTH + bodyLength;
+        if (type == Message.Type.STARTUP && totalLength > maxStartupTotalLength) {
+          return new HeaderExtractionResult.Error(
+              new ProtocolException(
+                  String.format(
+                      "Request is too big: length %d exceeds maximum allowed length %d.",
+                      totalLength, maxStartupTotalLength)),
+              streamId,
+              bodyLength);
+        }
         return new HeaderExtractionResult.Success(
             new Header(version, decodedFlags, streamId, type, bodyLength));
       } catch (ProtocolException e) {
@@ -411,12 +433,15 @@ public class Envelope {
       long bodyLength = buffer.getUnsignedInt(idx);
       idx += Header.BODY_LENGTH_SIZE;
 
+      long maxLength = type == Message.Type.STARTUP ? maxStartupTotalLength : maxTotalLength;
       long totalLength = bodyLength + Header.LENGTH;
-      if (totalLength > MAX_TOTAL_LENGTH) {
+      if (totalLength > maxLength) {
         // Enter the discard mode and discard everything received so far.
         discardingTooLongMessage = true;
         tooLongStreamId = streamId;
         tooLongTotalLength = totalLength;
+        tooLongMaxLength = maxLength;
+        tooLongType = type;
         bytesToDiscard = discard(buffer, totalLength);
         if (bytesToDiscard <= 0) fail();
         return null;
@@ -480,13 +505,19 @@ public class Envelope {
     private void fail() {
       // Reset to the initial state and throw the exception
       long tooLongTotalLength = this.tooLongTotalLength;
+      long tooLongMaxLength = this.tooLongMaxLength;
+      boolean tooLongStartup = this.tooLongType == Message.Type.STARTUP;
       this.tooLongTotalLength = 0;
+      this.tooLongMaxLength = 0;
+      this.tooLongType = null;
       discardingTooLongMessage = false;
       String msg =
           String.format(
               "Request is too big: length %d exceeds maximum allowed length %d.",
-              tooLongTotalLength, MAX_TOTAL_LENGTH);
-      throw ErrorMessage.wrap(new InvalidRequestException(msg), tooLongStreamId);
+              tooLongTotalLength, tooLongMaxLength);
+      RuntimeException error =
+          tooLongStartup ? new ProtocolException(msg) : new InvalidRequestException(msg);
+      throw ErrorMessage.wrap(error, tooLongStreamId);
     }
   }
 

@@ -149,7 +149,7 @@ public class InitialConnectionHandler extends ByteToMessageDecoder {
                 } else {
                   outboundInternal = res.encode(version);
                   ChannelPromise promise;
-                  if (useV5Framing) {
+                  if (useV5Framing && !(res instanceof ErrorMessage)) {
                     // in this case we need to defer configuring the pipeline until after the
                     // response has been sent, as the frame encoding specified in v5 should not be
                     // applied to the STARTUP response. The pipeline releases the allocator's

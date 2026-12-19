@@ -13,6 +13,7 @@ import org.apache.cassandra.stargate.config.Config;
 import org.apache.cassandra.stargate.config.EncryptionOptions;
 import org.apache.cassandra.stargate.exceptions.ConfigurationException;
 import org.apache.cassandra.stargate.security.SSLFactory;
+import org.apache.cassandra.stargate.transport.internal.messages.StartupMessage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -133,6 +134,8 @@ public class TransportDescriptor {
             false);
     }
     nativeTransportMaxMessageSizeInBytes = conf.native_transport_max_message_size_in_bytes;
+
+    StartupMessage.validateClientOptionLimits();
 
     // native transport encryption options
     if (conf.client_encryption_options != null) {

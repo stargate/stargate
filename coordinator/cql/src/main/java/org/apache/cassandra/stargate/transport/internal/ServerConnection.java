@@ -23,6 +23,7 @@ import io.netty.handler.ssl.SslHandler;
 import io.stargate.auth.AuthenticationService;
 import io.stargate.db.Authenticator;
 import io.stargate.db.ClientInfo;
+import io.stargate.db.DriverInfo;
 import io.stargate.db.Persistence;
 import java.net.InetSocketAddress;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -41,6 +42,7 @@ public class ServerConnection extends Connection {
   private final Persistence.Connection persistenceConnection;
   private final AuthenticationService authentication;
   private volatile ConnectionStage stage;
+  private volatile DriverInfo pendingDriverInfo;
   public final Counter requests = new Counter();
 
   ServerConnection(
@@ -98,6 +100,10 @@ public class ServerConnection extends Connection {
     return stage;
   }
 
+  public void setPendingDriverInfo(DriverInfo driverInfo) {
+    this.pendingDriverInfo = driverInfo;
+  }
+
   void validateNewMessage(Message.Type type, ProtocolVersion version) {
     switch (stage) {
       case ESTABLISHED:
@@ -150,6 +156,12 @@ public class ServerConnection extends Connection {
 
   private void authenticationComplete() {
     stage = ConnectionStage.READY;
+    DriverInfo driverInfo = this.pendingDriverInfo;
+    if (driverInfo != null) {
+      this.pendingDriverInfo = null;
+      clientInfo.registerDriverInfo(driverInfo);
+      getConnectionMetrics().updateDriverInfo(clientInfo);
+    }
     Channel channel = channel();
     Runnable completion =
         () -> {
