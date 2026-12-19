@@ -322,9 +322,9 @@ public abstract class Message {
     EnumSet<Envelope.Header.Flag> flags = EnumSet.noneOf(Envelope.Header.Flag.class);
     @SuppressWarnings("unchecked")
     Codec<Message> codec = (Codec<Message>) this.type.codec;
+    ByteBuf body = null;
     try {
       int messageSize = codec.encodedSize(this, version);
-      ByteBuf body;
       if (this instanceof Response) {
         Response message = (Response) this;
         UUID tracingId = message.getTracingId();
@@ -368,12 +368,7 @@ public abstract class Message {
         }
       }
 
-      try {
-        codec.encode(this, body, version);
-      } catch (Throwable e) {
-        body.release();
-        throw e;
-      }
+      codec.encode(this, body, version);
 
       // if the driver attempted to connect with a protocol version lower than the minimum supported
       // version, respond with a protocol error message with the correct message header for that
@@ -385,6 +380,7 @@ public abstract class Message {
 
       return Envelope.create(type, getStreamId(), responseVersion, flags, body);
     } catch (Throwable e) {
+      if (body != null) body.release();
       throw ErrorMessage.wrap(e, getStreamId());
     }
   }

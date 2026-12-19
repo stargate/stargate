@@ -24,6 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
@@ -35,18 +36,23 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import org.apache.cassandra.net.FrameEncoderCrc;
 import org.apache.cassandra.net.ResourceLimits;
+import org.apache.cassandra.stargate.config.EncryptionOptions;
 import org.apache.cassandra.stargate.exceptions.InvalidRequestException;
 import org.apache.cassandra.stargate.exceptions.OverloadedException;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
+import org.apache.cassandra.stargate.transport.ServerError;
 import org.apache.cassandra.stargate.transport.internal.CqlTestChannel.HoldingConfigurator;
 import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
+import org.apache.cassandra.stargate.transport.internal.messages.ReadyMessage;
 import org.apache.cassandra.stargate.transport.internal.messages.StartupMessage;
 import org.apache.cassandra.utils.memory.BufferPool;
 import org.apache.cassandra.utils.memory.BufferPools;
@@ -617,6 +623,66 @@ public class CQLConnectionTest {
     assertThat(responses.get(0).getStreamId()).isEqualTo(7);
     assertThat(((ErrorMessage) responses.get(0)).error).hasMessageContaining("Unknown opcode 99");
     assertThat(channel.isOpen()).isFalse();
+  }
+
+  @Test
+  public void testUnencodableV5ResponseIsAnsweredWithServerErrorAndReleasesCapacity()
+      throws Exception {
+    PipelineConfigurator configurator =
+        new PipelineConfigurator(
+            false,
+            false,
+            false,
+            EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED,
+            () -> v -> true) {
+          @Override
+          protected Message.Decoder<Message.Request> messageDecoder() {
+            return new Message.Decoder<Message.Request>() {
+              @Override
+              Message.Request decode(Channel channel, Envelope source) {
+                Message.Request req =
+                    new Message.Request(Message.Type.OPTIONS) {
+                      @Override
+                      protected CompletableFuture<? extends Response> execute(
+                          long queryStartNanoTime) {
+                        ReadyMessage res = new ReadyMessage();
+                        // a null custom payload key fails response encoding
+                        res.setCustomPayload(
+                            Collections.singletonMap(null, ByteBuffer.wrap(new byte[] {1})));
+                        return CompletableFuture.completedFuture(res);
+                      }
+                    };
+                req.setStreamId(source.header.streamId);
+                req.setSource(source);
+                req.attach(channel.attr(Connection.attributeKey).get());
+                return req;
+              }
+            };
+          }
+        };
+    int queueCapacity = TransportDescriptor.getNativeTransportReceiveQueueCapacityInBytes();
+    CqlTestChannel channel = null;
+    try {
+      // force V5 requests onto the shared in-flight limits so capacity release is checked
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(0);
+      channel = startedChannel(configurator);
+      BufferPool bufferPool = BufferPools.forNetworking();
+      long usedBefore = bufferPool.usedSizeInBytes();
+
+      channel.send(options(11, 100));
+
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      assertThat(responses.get(0).getStreamId()).isEqualTo(11);
+      assertThat(((ErrorMessage) responses.get(0)).error)
+          .isInstanceOf(ServerError.class)
+          .hasMessageContaining("Failed to encode the response");
+      assertThat(ClientResourceLimits.getCurrentGlobalUsage()).isEqualTo(0);
+      assertThat(bufferPool.usedSizeInBytes()).isEqualTo(usedBefore);
+    } finally {
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(queueCapacity);
+      if (channel != null) channel.close();
+    }
   }
 
   @Test

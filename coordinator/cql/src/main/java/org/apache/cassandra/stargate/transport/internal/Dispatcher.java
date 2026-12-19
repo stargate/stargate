@@ -26,13 +26,16 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.apache.cassandra.net.FrameEncoder;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
+import org.apache.cassandra.stargate.transport.ServerError;
 import org.apache.cassandra.stargate.transport.internal.Flusher.FlushItem;
 import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
 import org.apache.cassandra.stargate.transport.internal.messages.EventMessage;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -122,9 +125,9 @@ public class Dispatcher {
                   new ExceptionHandlers.UnexpectedChannelExceptionHandler(channel, true);
               ErrorMessage errorMessage = ErrorMessage.fromException(error, handler);
               errorMessage.setStreamId(request.getStreamId());
-              toFlush = forFlusher.toFlushItem(channel, request, errorMessage);
+              toFlush = toFlushItem(forFlusher, channel, request, errorMessage);
             } else {
-              toFlush = forFlusher.toFlushItem(channel, request, res);
+              toFlush = toFlushItem(forFlusher, channel, request, res);
             }
             flush(toFlush);
           });
@@ -136,6 +139,34 @@ public class Dispatcher {
       // JVMStabilityInspector.inspectThrowable(t);
     } finally {
       ClientWarn.instance.resetWarnings();
+    }
+  }
+
+  /**
+   * Answers the request with a server error if its response can't be encoded, as the flush item is
+   * what releases the request. The fallback encodes only a fixed error code and message.
+   */
+  private static FlushItem<?> toFlushItem(
+      FlushItemConverter forFlusher,
+      Channel channel,
+      Message.Request request,
+      Message.Response response) {
+    try {
+      return forFlusher.toFlushItem(channel, request, response);
+    } catch (Throwable t) {
+      NoSpamLogger.log(
+          logger,
+          NoSpamLogger.Level.ERROR,
+          1,
+          TimeUnit.MINUTES,
+          "Failed to encode the response to a {} request",
+          request.type,
+          t);
+      ErrorMessage error =
+          ErrorMessage.fromException(new ServerError("Failed to encode the response"));
+      error.setStreamId(request.getStreamId());
+      error.attach(request.connection());
+      return forFlusher.toFlushItem(channel, request, error);
     }
   }
 
