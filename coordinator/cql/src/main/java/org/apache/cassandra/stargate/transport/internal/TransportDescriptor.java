@@ -26,7 +26,7 @@ public class TransportDescriptor {
   private static InetAddress rpcAddress;
 
   private static volatile long nativeTransportMaxMessageSizeInBytes;
-  private static volatile boolean nativeTransportMaxMessageSizeConfiguredExplicitly;
+  private static volatile Long nativeTransportMaxMessageSizeConfiguredInBytes;
 
   private enum ByteUnit {
     KIBI_BYTES(2048 * 1024, 1024),
@@ -113,11 +113,10 @@ public class TransportDescriptor {
     }
 
     if (conf.native_transport_max_message_size_in_bytes == null) {
-      nativeTransportMaxMessageSizeConfiguredExplicitly = false;
+      nativeTransportMaxMessageSizeConfiguredInBytes = null;
       conf.native_transport_max_message_size_in_bytes =
           calculateDefaultNativeTransportMaxMessageSizeInBytes();
     } else {
-      nativeTransportMaxMessageSizeConfiguredExplicitly = true;
       long maxCqlMessageSize = conf.native_transport_max_message_size_in_bytes;
       if (maxCqlMessageSize < 0)
         throw new ConfigurationException(
@@ -132,6 +131,8 @@ public class TransportDescriptor {
         throw new ConfigurationException(
             "native_transport_max_message_size_in_bytes must not exceed native_transport_max_concurrent_requests_in_bytes_per_ip",
             false);
+
+      nativeTransportMaxMessageSizeConfiguredInBytes = maxCqlMessageSize;
     }
     nativeTransportMaxMessageSizeInBytes = conf.native_transport_max_message_size_in_bytes;
 
@@ -198,11 +199,7 @@ public class TransportDescriptor {
   public static void setNativeTransportMaxConcurrentRequestsInBytes(
       long maxConcurrentRequestsInBytes) {
     conf.native_transport_max_concurrent_requests_in_bytes = maxConcurrentRequestsInBytes;
-    long newNativeTransportMaxMessageSizeInBytes =
-        nativeTransportMaxMessageSizeConfiguredExplicitly
-            ? Math.min(maxConcurrentRequestsInBytes, getNativeTransportMaxMessageSizeInBytes())
-            : calculateDefaultNativeTransportMaxMessageSizeInBytes();
-    setNativeTransportMaxMessageSizeInBytes(newNativeTransportMaxMessageSizeInBytes);
+    updateNativeTransportMaxMessageSizeInBytes();
   }
 
   public static long getNativeTransportMaxConcurrentRequestsInBytesPerIp() {
@@ -212,11 +209,7 @@ public class TransportDescriptor {
   public static void setNativeTransportMaxConcurrentRequestsInBytesPerIp(
       long maxConcurrentRequestsInBytes) {
     conf.native_transport_max_concurrent_requests_in_bytes_per_ip = maxConcurrentRequestsInBytes;
-    long newNativeTransportMaxMessageSizeInBytes =
-        nativeTransportMaxMessageSizeConfiguredExplicitly
-            ? Math.min(maxConcurrentRequestsInBytes, getNativeTransportMaxMessageSizeInBytes())
-            : calculateDefaultNativeTransportMaxMessageSizeInBytes();
-    setNativeTransportMaxMessageSizeInBytes(newNativeTransportMaxMessageSizeInBytes);
+    updateNativeTransportMaxMessageSizeInBytes();
   }
 
   public static long getNativeTransportMaxMessageSizeInBytes() {
@@ -229,6 +222,18 @@ public class TransportDescriptor {
   public static void setNativeTransportMaxMessageSizeInBytes(long maxMessageSizeInBytes) {
     conf.native_transport_max_message_size_in_bytes = maxMessageSizeInBytes;
     nativeTransportMaxMessageSizeInBytes = maxMessageSizeInBytes;
+  }
+
+  private static synchronized void updateNativeTransportMaxMessageSizeInBytes() {
+    long newNativeTransportMaxMessageSizeInBytes =
+        nativeTransportMaxMessageSizeConfiguredInBytes == null
+            ? calculateDefaultNativeTransportMaxMessageSizeInBytes()
+            : Math.min(
+                nativeTransportMaxMessageSizeConfiguredInBytes,
+                Math.min(
+                    conf.native_transport_max_concurrent_requests_in_bytes,
+                    conf.native_transport_max_concurrent_requests_in_bytes_per_ip));
+    setNativeTransportMaxMessageSizeInBytes(newNativeTransportMaxMessageSizeInBytes);
   }
 
   private static long calculateDefaultNativeTransportMaxMessageSizeInBytes() {

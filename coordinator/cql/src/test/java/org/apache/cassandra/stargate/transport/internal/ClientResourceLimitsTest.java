@@ -66,6 +66,41 @@ public class ClientResourceLimitsTest {
   }
 
   @Test
+  public void testWaitingRequestResumesWhenLimitIsRaised() throws Exception {
+    // waiting on the global limit
+    ClientResourceLimits.setEndpointLimit(HIGH_LIMIT);
+    raiseLimitTest(() -> ClientResourceLimits.setGlobalLimit(HIGH_LIMIT));
+
+    // waiting on the endpoint limit
+    ClientResourceLimits.setEndpointLimit(LOW_LIMIT);
+    ClientResourceLimits.setGlobalLimit(HIGH_LIMIT);
+    raiseLimitTest(() -> ClientResourceLimits.setEndpointLimit(HIGH_LIMIT));
+  }
+
+  private void raiseLimitTest(Runnable raiseLimit) throws Exception {
+    ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(PEER);
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = startedChannel(configurator);
+    long held = 0;
+    try {
+      held = LOW_LIMIT * 2 / 3;
+      allocator.allocate(held);
+
+      channel.send(options(1, (int) (LOW_LIMIT * 2 / 3)));
+      assertThat(configurator.held).isEmpty();
+
+      raiseLimit.run();
+      channel.runPendingTasks();
+      assertThat(configurator.held).hasSize(1);
+    } finally {
+      if (held > 0) allocator.release(held);
+      configurator.releaseAll();
+      channel.close();
+      allocator.release();
+    }
+  }
+
+  @Test
   public void testWaitingRequestResumesWhenPreV5RequestReleasesItsBytes() throws Exception {
     // the request waits for global capacity
     ClientResourceLimits.setEndpointLimit(HIGH_LIMIT);

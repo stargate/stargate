@@ -83,4 +83,35 @@ public class TransportDescriptorTest {
       TransportDescriptor.daemonInitialization(restore);
     }
   }
+
+  @Test
+  public void testConfiguredMaxMessageSizeRestoredWhenInFlightLimitsRaised() {
+    long endpointLimit = TransportDescriptor.getNativeTransportMaxConcurrentRequestsInBytesPerIp();
+    long globalLimit = TransportDescriptor.getNativeTransportMaxConcurrentRequestsInBytes();
+    try {
+      Config config = new Config();
+      config.native_transport_max_message_size_in_bytes = 2000L;
+      config.native_transport_max_concurrent_requests_in_bytes = 4000;
+      config.native_transport_max_concurrent_requests_in_bytes_per_ip = 4000;
+      TransportDescriptor.daemonInitialization(config);
+      assertThat(TransportDescriptor.getNativeTransportMaxMessageSizeInBytes()).isEqualTo(2000);
+
+      TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytes(1000);
+      assertThat(TransportDescriptor.getNativeTransportMaxMessageSizeInBytes()).isEqualTo(1000);
+
+      TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytesPerIp(500);
+      assertThat(TransportDescriptor.getNativeTransportMaxMessageSizeInBytes()).isEqualTo(500);
+
+      TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytesPerIp(4000);
+      assertThat(TransportDescriptor.getNativeTransportMaxMessageSizeInBytes()).isEqualTo(1000);
+
+      TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytes(4000);
+      assertThat(TransportDescriptor.getNativeTransportMaxMessageSizeInBytes()).isEqualTo(2000);
+    } finally {
+      Config restore = new Config();
+      restore.native_transport_max_concurrent_requests_in_bytes = globalLimit;
+      restore.native_transport_max_concurrent_requests_in_bytes_per_ip = endpointLimit;
+      TransportDescriptor.daemonInitialization(restore);
+    }
+  }
 }

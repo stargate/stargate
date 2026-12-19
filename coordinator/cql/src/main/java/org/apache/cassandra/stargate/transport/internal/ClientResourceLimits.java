@@ -44,7 +44,13 @@ public class ClientResourceLimits {
 
   public static Allocator getAllocatorForEndpoint(InetAddress endpoint) {
     while (true) {
-      Allocator result = PER_ENDPOINT_ALLOCATORS.computeIfAbsent(endpoint, Allocator::new);
+      Allocator result = PER_ENDPOINT_ALLOCATORS.get(endpoint);
+      if (result == null) {
+        // under the lock setEndpointLimit holds, so a new allocator can't miss a limit change
+        synchronized (ClientResourceLimits.class) {
+          result = PER_ENDPOINT_ALLOCATORS.computeIfAbsent(endpoint, Allocator::new);
+        }
+      }
       if (result.acquire()) return result;
 
       PER_ENDPOINT_ALLOCATORS.remove(endpoint, result);
@@ -56,8 +62,12 @@ public class ClientResourceLimits {
   }
 
   public static void setGlobalLimit(long newLimit) {
-    TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytes(newLimit);
-    long existingLimit = GLOBAL_LIMIT.setLimit(getGlobalLimit());
+    long existingLimit;
+    synchronized (ClientResourceLimits.class) {
+      TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytes(newLimit);
+      existingLimit = GLOBAL_LIMIT.setLimit(getGlobalLimit());
+      GLOBAL_QUEUE.signal();
+    }
     logger.info(
         "Changed native_max_transport_requests_in_bytes from {} to {}", existingLimit, newLimit);
   }
@@ -71,11 +81,16 @@ public class ClientResourceLimits {
   }
 
   public static void setEndpointLimit(long newLimit) {
-    long existingLimit = TransportDescriptor.getNativeTransportMaxConcurrentRequestsInBytesPerIp();
-    TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytesPerIp(
-        newLimit); // ensure new instances get the new limit
-    for (Allocator allocator : PER_ENDPOINT_ALLOCATORS.values())
-      existingLimit = allocator.endpointAndGlobal.endpoint().setLimit(newLimit);
+    long existingLimit;
+    synchronized (ClientResourceLimits.class) {
+      existingLimit = TransportDescriptor.getNativeTransportMaxConcurrentRequestsInBytesPerIp();
+      TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytesPerIp(
+          newLimit); // ensure new instances get the new limit
+      for (Allocator allocator : PER_ENDPOINT_ALLOCATORS.values()) {
+        existingLimit = allocator.endpointAndGlobal.endpoint().setLimit(newLimit);
+        allocator.waitQueue.signal();
+      }
+    }
     logger.info(
         "Changed native_max_transport_requests_in_bytes_per_ip from {} to {}",
         existingLimit,
