@@ -20,17 +20,29 @@ package org.apache.cassandra.stargate.transport.internal;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.nio.ByteBuffer;
+import java.util.EnumSet;
+import java.util.List;
 import org.apache.cassandra.net.FrameEncoderCrc;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
+import org.apache.cassandra.stargate.transport.internal.CqlTestChannel.HoldingConfigurator;
+import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
 import org.apache.cassandra.utils.memory.BufferPool;
 import org.apache.cassandra.utils.memory.BufferPools;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 public class CQLConnectionTest {
+  @BeforeEach
+  public void setup() {
+    CqlTestChannel.configure();
+  }
+
   @Test
   public void errorFramePayloadIsHandedOffAndNotReleasedByHandler() {
     EmbeddedChannel channel =
@@ -56,5 +68,53 @@ public class CQLConnectionTest {
     assertThat(pool.usedSizeInBytes()).isGreaterThan(used);
     frame.release();
     assertThat(pool.usedSizeInBytes()).isEqualTo(used);
+  }
+
+  @Test
+  public void testRecoverableEnvelopeDecodingErrors() throws Exception {
+    // a request with an unknown opcode is answered with an error, and the next one is processed
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = startedChannel(configurator);
+    try {
+      ByteBuffer invalid = CqlTestChannel.bytes(options(1, 10));
+      invalid.put(4, (byte) 99);
+      ByteBuffer valid = CqlTestChannel.bytes(options(2, 10));
+      ByteBuffer frame = ByteBuffer.allocate(invalid.remaining() + valid.remaining());
+      frame.put(invalid).put(valid).flip();
+      channel.sendFrame(true, frame);
+
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      ErrorMessage error = (ErrorMessage) responses.get(0);
+      assertThat(error.getStreamId()).isEqualTo(1);
+      assertThat(error.error)
+          .isInstanceOf(ProtocolException.class)
+          .hasMessageContaining("Unknown opcode 99");
+      assertThat(configurator.held).hasSize(1);
+      assertThat(configurator.held.peek().request.getStreamId()).isEqualTo(2);
+      assertThat(channel.isOpen()).isTrue();
+    } finally {
+      configurator.releaseAll();
+      channel.close();
+    }
+  }
+
+  static CqlTestChannel startedChannel(PipelineConfigurator configurator) throws Exception {
+    CqlTestChannel channel = new CqlTestChannel(configurator);
+    assertThat(channel.startup(ProtocolVersion.V5).type).isEqualTo(Message.Type.READY);
+    return channel;
+  }
+
+  static Envelope options(int streamId, int bodySize) {
+    return options(streamId, bodySize, ProtocolVersion.V5);
+  }
+
+  static Envelope options(int streamId, int bodySize, ProtocolVersion version) {
+    return Envelope.create(
+        Message.Type.OPTIONS,
+        streamId,
+        version,
+        EnumSet.noneOf(Envelope.Header.Flag.class),
+        Unpooled.wrappedBuffer(new byte[bodySize]));
   }
 }
