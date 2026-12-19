@@ -37,7 +37,9 @@ import org.apache.cassandra.stargate.exceptions.OverloadedException;
 import org.apache.cassandra.stargate.metrics.ClientMetrics;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
+import org.apache.cassandra.stargate.transport.ServerError;
 import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
+import org.apache.cassandra.stargate.transport.internal.messages.EventMessage;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
 import org.slf4j.Logger;
@@ -210,12 +212,31 @@ public class PreV5Handlers {
   @ChannelHandler.Sharable
   public static class ProtocolEncoder extends MessageToMessageEncoder<Message> {
     public static final ProtocolEncoder instance = new ProtocolEncoder();
+    private static final Logger logger = LoggerFactory.getLogger(ProtocolEncoder.class);
 
     private ProtocolEncoder() {}
 
     public void encode(ChannelHandlerContext ctx, Message source, List results) {
       ProtocolVersion version = getConnectionVersion(ctx);
-      results.add(source.encode(version));
+      try {
+        results.add(source.encode(version));
+      } catch (Throwable t) {
+        // a response that can't be encoded is answered with a server error, as Dispatcher does for
+        // V5
+        if (!(source instanceof Message.Response) || source instanceof EventMessage) throw t;
+        NoSpamLogger.log(
+            logger,
+            NoSpamLogger.Level.ERROR,
+            1,
+            TimeUnit.MINUTES,
+            "Failed to encode a {} response",
+            source.type,
+            t);
+        ErrorMessage error =
+            ErrorMessage.fromException(new ServerError("Failed to encode the response"));
+        error.setStreamId(source.getStreamId());
+        results.add(error.encode(version));
+      }
     }
   }
 

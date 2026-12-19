@@ -21,8 +21,12 @@ import static org.apache.cassandra.stargate.transport.internal.CqlTestChannel.MA
 import static org.apache.cassandra.stargate.transport.internal.CqlTestChannel.PEER;
 import static org.apache.cassandra.stargate.transport.internal.CqlTestChannel.bytes;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.PoolArenaMetric;
+import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocatorMetric;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -30,6 +34,9 @@ import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.ReferenceCountUtil;
+import io.stargate.db.Result;
+import io.stargate.db.schema.Column;
+import io.stargate.db.schema.ImmutableColumn;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -41,6 +48,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.cassandra.net.FrameEncoderCrc;
 import org.apache.cassandra.net.ResourceLimits;
@@ -52,10 +60,14 @@ import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.stargate.transport.ServerError;
 import org.apache.cassandra.stargate.transport.internal.CqlTestChannel.HoldingConfigurator;
 import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
+import org.apache.cassandra.stargate.transport.internal.messages.EventMessage;
 import org.apache.cassandra.stargate.transport.internal.messages.ReadyMessage;
+import org.apache.cassandra.stargate.transport.internal.messages.ResultMessage;
 import org.apache.cassandra.stargate.transport.internal.messages.StartupMessage;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.memory.BufferPool;
 import org.apache.cassandra.utils.memory.BufferPools;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -623,6 +635,205 @@ public class CQLConnectionTest {
     assertThat(responses.get(0).getStreamId()).isEqualTo(7);
     assertThat(((ErrorMessage) responses.get(0)).error).hasMessageContaining("Unknown opcode 99");
     assertThat(channel.isOpen()).isFalse();
+  }
+
+  @Test
+  public void testOverlongColumnAliasIsAnsweredWithServerError() throws Exception {
+    testOverlongColumnAlias(ProtocolVersion.V4);
+    testOverlongColumnAlias(ProtocolVersion.V5);
+  }
+
+  private void testOverlongColumnAlias(ProtocolVersion version) throws Exception {
+    // 40,000 UTF-16 chars (<= 65535), 80,000 UTF-8 bytes (> 65535)
+    String longAlias = "\uD83D\uDE00".repeat(20_000);
+    Column column =
+        ImmutableColumn.builder()
+            .keyspace("ks")
+            .table("tbl")
+            .name(longAlias)
+            .type(Column.Type.Text)
+            .kind(Column.Kind.Regular)
+            .build();
+    Result.Rows rows =
+        new Result.Rows(
+            Collections.emptyList(),
+            new Result.ResultMetadata(
+                EnumSet.of(Result.Flag.GLOBAL_TABLES_SPEC),
+                Collections.singletonList(column),
+                null,
+                null));
+    AtomicBoolean sendOverlong = new AtomicBoolean(true);
+    PipelineConfigurator configurator =
+        new PipelineConfigurator(
+            false,
+            false,
+            false,
+            EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED,
+            () -> v -> true) {
+          @Override
+          protected Message.Decoder<Message.Request> messageDecoder() {
+            return new Message.Decoder<Message.Request>() {
+              @Override
+              Message.Request decode(Channel channel, Envelope source) {
+                Message.Request req =
+                    new Message.Request(Message.Type.OPTIONS) {
+                      @Override
+                      protected CompletableFuture<? extends Response> execute(
+                          long queryStartNanoTime) {
+                        Response res =
+                            sendOverlong.get() ? new ResultMessage(rows) {} : new ReadyMessage();
+                        return CompletableFuture.completedFuture(res);
+                      }
+                    };
+                req.setStreamId(source.header.streamId);
+                req.setSource(source);
+                req.attach(channel.attr(Connection.attributeKey).get());
+                return req;
+              }
+            };
+          }
+        };
+    int queueCapacity = TransportDescriptor.getNativeTransportReceiveQueueCapacityInBytes();
+    CqlTestChannel channel = new CqlTestChannel(configurator);
+    try {
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(0);
+      assertThat(channel.startup(version).type).isEqualTo(Message.Type.READY);
+      BufferPool bufferPool = BufferPools.forNetworking();
+      long usedBefore = bufferPool.usedSizeInBytes();
+
+      if (version.isGreaterOrEqualTo(ProtocolVersion.V5)) {
+        channel.send(options(13, 100, version));
+      } else {
+        ResultMessage res = new ResultMessage(rows) {};
+        res.setStreamId(13);
+        channel.writeOutbound(res);
+      }
+
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      assertThat(responses.get(0).getStreamId()).isEqualTo(13);
+      assertThat(((ErrorMessage) responses.get(0)).error)
+          .isInstanceOf(ServerError.class)
+          .hasMessageContaining("Failed to encode the response");
+      assertThat(ClientResourceLimits.getCurrentGlobalUsage()).isEqualTo(0);
+      assertThat(bufferPool.usedSizeInBytes()).isEqualTo(usedBefore);
+
+      // connection remains usable after an unencodable response
+      sendOverlong.set(false);
+      if (version.isGreaterOrEqualTo(ProtocolVersion.V5)) {
+        channel.send(options(14, 10, version));
+        List<Message.Response> next = channel.responses();
+        assertThat(next).hasSize(1);
+        assertThat(next.get(0).type).isEqualTo(Message.Type.READY);
+      } else {
+        channel.sendUnframed(options(14, 0, version));
+        List<Message.Response> next = channel.responses();
+        assertThat(next).hasSize(1);
+        assertThat(next.get(0).type).isEqualTo(Message.Type.SUPPORTED);
+      }
+    } finally {
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(queueCapacity);
+      channel.close();
+    }
+  }
+
+  @Test
+  public void testMultibyteWarningOverMaxStringLengthIsTruncated() {
+    String emoji = "\uD83D\uDE00"; // 2 UTF-16 chars, 4 UTF-8 bytes
+    String longWarning = emoji.repeat(20_000); // 40,000 chars <= 65535, 80,000 UTF-8 bytes > 65535
+    String expected =
+        emoji.repeat((FBUtilities.MAX_UNSIGNED_SHORT - " [truncated]".length()) / 4)
+            + " [truncated]";
+
+    Result voidResult = new Result.Void().setWarnings(Collections.singletonList(longWarning));
+    ResultMessage resultMsg = new ResultMessage(voidResult) {};
+    resultMsg.setStreamId(5);
+    Envelope encodedResult = resultMsg.encode(ProtocolVersion.V5);
+    try {
+      Message.Response decoded = Message.responseDecoder().decode(null, encodedResult);
+      assertThat(decoded).isInstanceOf(ResultMessage.class);
+      assertThat(decoded.getWarnings()).containsExactly(expected);
+      assertThat(CBUtil.encodedUTF8Length(decoded.getWarnings().get(0)))
+          .isLessThanOrEqualTo(FBUtilities.MAX_UNSIGNED_SHORT);
+    } finally {
+      encodedResult.release();
+    }
+
+    ServerError serverError = new ServerError("boom");
+    serverError.setWarnings(Collections.singletonList(longWarning));
+    ErrorMessage errorMsg = ErrorMessage.fromException(serverError);
+    errorMsg.setStreamId(6);
+    Envelope encodedError = errorMsg.encode(ProtocolVersion.V5);
+    try {
+      Message.Response decoded = Message.responseDecoder().decode(null, encodedError);
+      assertThat(decoded).isInstanceOf(ErrorMessage.class);
+      assertThat(decoded.getWarnings()).containsExactly(expected);
+    } finally {
+      encodedError.release();
+    }
+  }
+
+  @Test
+  public void testUnencodableCustomPayloadReleasesBody() {
+    Assumptions.assumeTrue(CBUtil.allocator instanceof PooledByteBufAllocator);
+    PooledByteBufAllocatorMetric metric = ((PooledByteBufAllocator) CBUtil.allocator).metric();
+    ResultMessage response = new ResultMessage(new Result.Void()) {};
+    response.setStreamId(15);
+    response.setCustomPayload(
+        Collections.singletonMap(
+            "a".repeat(FBUtilities.MAX_UNSIGNED_SHORT + 1),
+            ByteBuffer.allocate(metric.chunkSize())));
+    long before = activeHugeAllocations(metric);
+
+    assertThatThrownBy(() -> response.encode(ProtocolVersion.V5))
+        .hasRootCauseInstanceOf(IllegalArgumentException.class);
+    assertThat(activeHugeAllocations(metric)).isEqualTo(before);
+  }
+
+  private static long activeHugeAllocations(PooledByteBufAllocatorMetric metric) {
+    long total = 0;
+    for (PoolArenaMetric arena : metric.directArenas()) total += arena.numActiveHugeAllocations();
+    for (PoolArenaMetric arena : metric.heapArenas()) total += arena.numActiveHugeAllocations();
+    return total;
+  }
+
+  @Test
+  public void testUnencodableV4ResponseIsAnsweredWithServerError() throws Exception {
+    CqlTestChannel channel = new CqlTestChannel();
+    assertThat(channel.startup(ProtocolVersion.V4).type).isEqualTo(Message.Type.READY);
+
+    ReadyMessage unencodable = new ReadyMessage();
+    unencodable.setStreamId(13);
+    unencodable.setCustomPayload(
+        Collections.singletonMap(
+            "k".repeat(FBUtilities.MAX_UNSIGNED_SHORT + 1), ByteBuffer.wrap(new byte[] {1})));
+    channel.writeOutbound(unencodable);
+
+    List<Message.Response> responses = channel.responses();
+    assertThat(responses).hasSize(1);
+    assertThat(responses.get(0).getStreamId()).isEqualTo(13);
+    assertThat(((ErrorMessage) responses.get(0)).error)
+        .isInstanceOf(ServerError.class)
+        .hasMessageContaining("Failed to encode the response");
+    channel.close();
+  }
+
+  @Test
+  public void testUnencodableV5EventIsDropped() throws Exception {
+    CqlTestChannel channel = startedChannel(new HoldingConfigurator());
+    EventMessage unencodable =
+        new EventMessage(
+            new Event.SchemaChange(
+                Event.SchemaChange.Change.CREATED,
+                Event.SchemaChange.Target.FUNCTION,
+                "ks",
+                "fn",
+                Collections.singletonList("a".repeat(FBUtilities.MAX_UNSIGNED_SHORT + 1)),
+                null));
+    channel.attr(Dispatcher.EVENT_DISPATCHER).get().accept(unencodable);
+
+    assertThat(channel.responses()).isEmpty();
+    channel.close();
   }
 
   @Test
