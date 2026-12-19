@@ -26,8 +26,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.cassandra.metrics.DecayingEstimatedHistogramReservoir;
-import org.apache.cassandra.net.AbstractMessageHandler;
 import org.apache.cassandra.net.ResourceLimits;
+import org.apache.cassandra.stargate.transport.internal.net.AbstractMessageHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -205,8 +205,9 @@ public class ClientResourceLimits {
    * Used in protocol V5 and later by the AbstractMessageHandler/CQLMessageHandler hierarchy. This
    * hides the allocate/tryAllocate/release methods from EndpointResourceLimits and exposes the
    * endpoint and global limits, along with their corresponding {@link
-   * org.apache.cassandra.net.AbstractMessageHandler.WaitQueue} directly. Provided as an interface
-   * and single implementation for testing (see CQLConnectionTest)
+   * org.apache.cassandra.stargate.transport.internal.net.AbstractMessageHandler.WaitQueue}
+   * directly. Provided as an interface and single implementation for testing (see
+   * CQLConnectionTest)
    */
   interface ResourceProvider {
     ResourceLimits.Limit globalLimit();

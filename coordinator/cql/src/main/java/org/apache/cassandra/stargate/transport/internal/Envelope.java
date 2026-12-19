@@ -196,7 +196,7 @@ public class Envelope {
      *   <li>The input is a ByteBuffer rather than a ByteBuf
      *   <li>This cannot return null, as V5 always deals with entire CQL messages. Coalescing of
      *       bytes off the wire happens at the layer below, in {@link
-     *       org.apache.cassandra.net.FrameDecoder}
+     *       org.apache.cassandra.stargate.transport.internal.net.FrameDecoder}
      *   <li>This method never throws {@link ProtocolException}. Instead, a subclass of {@link
      *       HeaderExtractionResult} is returned which may provide either a {@link Header} or a
      *       {@link ProtocolException},depending on the result of its {@link
