@@ -131,12 +131,8 @@ public class InitialConnectionHandler extends ByteToMessageDecoder {
           }
 
           // Cassandra {4.0.10) Patched similar to current CQL
-          CompletableFuture<? extends Message.Response> response;
-          try {
-            response = Dispatcher.processRequest((ServerConnection) connection, startup);
-          } catch (RuntimeException e) {
-            throw ErrorMessage.wrap(e, inbound.header.streamId);
-          }
+          CompletableFuture<? extends Message.Response> response =
+              Dispatcher.processRequest((ServerConnection) connection, startup);
           response.whenComplete(
               (res, error) -> {
                 Envelope outboundInternal;

@@ -76,15 +76,15 @@ public class Dispatcher {
    */
   static CompletableFuture<Message.Response> processRequest(
       ServerConnection connection, Message.Request request) {
-    long queryStartNanoTime = System.nanoTime();
-    if (connection.getVersion().isGreaterOrEqualTo(ProtocolVersion.V4))
-      ClientWarn.instance.captureWarnings();
-    // Cassandra {4.0.10} patched to not get queryState
-    connection.validateNewMessage(request.type, connection.getVersion());
-
-    Message.logger.trace("Received: {}, v={}", request, connection.getVersion());
-    connection.requests.inc();
     try {
+      long queryStartNanoTime = System.nanoTime();
+      if (connection.getVersion().isGreaterOrEqualTo(ProtocolVersion.V4))
+        ClientWarn.instance.captureWarnings();
+      // Cassandra {4.0.10} patched to not get queryState
+      connection.validateNewMessage(request.type, connection.getVersion());
+
+      Message.logger.trace("Received: {}, v={}", request, connection.getVersion());
+      connection.requests.inc();
       CompletableFuture<? extends Message.Response> res = request.execute(queryStartNanoTime);
       return res.thenApply(
           response -> {
@@ -95,9 +95,11 @@ public class Dispatcher {
             connection.applyStateTransition(request.type, response.type);
             return response;
           });
-    } catch (RuntimeException | Error e) {
-      logger.trace("Unexpected error while processing request", e);
-      throw e;
+    } catch (Throwable t) {
+      logger.trace("Unexpected error while processing request", t);
+      return CompletableFuture.failedFuture(t);
+    } finally {
+      ClientWarn.instance.resetWarnings();
     }
   }
 

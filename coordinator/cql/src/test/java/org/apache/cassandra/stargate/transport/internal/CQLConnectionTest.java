@@ -620,6 +620,43 @@ public class CQLConnectionTest {
   }
 
   @Test
+  public void testUnexpectedStartupOnReadyConnectionIsAnsweredAndReleasesCapacity()
+      throws Exception {
+    testUnexpectedStartupOnReadyConnection(ProtocolVersion.V4);
+    testUnexpectedStartupOnReadyConnection(ProtocolVersion.V5);
+  }
+
+  private void testUnexpectedStartupOnReadyConnection(ProtocolVersion version) throws Exception {
+    int queueCapacity = TransportDescriptor.getNativeTransportReceiveQueueCapacityInBytes();
+    CqlTestChannel channel = new CqlTestChannel();
+    try {
+      // force V5 requests onto the shared in-flight limits so capacity release is checked
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(0);
+      assertThat(channel.startup(version).type).isEqualTo(Message.Type.READY);
+      BufferPool bufferPool = BufferPools.forNetworking();
+      long usedBefore = bufferPool.usedSizeInBytes();
+
+      StartupMessage duplicate = new StartupMessage(CqlTestChannel.startupOptions());
+      duplicate.setStreamId(9);
+      Envelope encoded = duplicate.encode(version);
+      if (version.isGreaterOrEqualTo(ProtocolVersion.V5)) channel.send(encoded);
+      else channel.sendUnframed(encoded);
+
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      assertThat(responses.get(0).getStreamId()).isEqualTo(9);
+      assertThat(((ErrorMessage) responses.get(0)).error)
+          .isInstanceOf(ProtocolException.class)
+          .hasMessageContaining("already initialized");
+      assertThat(ClientResourceLimits.getCurrentGlobalUsage()).isEqualTo(0);
+      assertThat(bufferPool.usedSizeInBytes()).isEqualTo(usedBefore);
+    } finally {
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(queueCapacity);
+      channel.close();
+    }
+  }
+
+  @Test
   public void testUnknownOpcodeClosesConnection() throws Exception {
     // a V4 header with opcode 99
     testInvalidHeaderClosesConnection(4, 0, 0, 1, 99, 0, 0, 0, 0);
