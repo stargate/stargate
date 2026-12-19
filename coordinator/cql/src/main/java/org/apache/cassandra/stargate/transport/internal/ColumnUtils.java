@@ -154,11 +154,11 @@ public class ColumnUtils {
   }
 
   public static void encodeColumn(Column column, ByteBuf dest, ProtocolVersion version) {
-    CBUtil.writeAsciiString(column.name(), dest);
+    CBUtil.writeString(column.name(), dest);
     encodeType(column.type(), dest, version);
   }
 
   public static int encodeSizeColumn(Column column, ProtocolVersion version) {
-    return CBUtil.sizeOfAsciiString(column.name()) + encodeSizeType(column.type(), version);
+    return CBUtil.sizeOfString(column.name()) + encodeSizeType(column.type(), version);
   }
 }

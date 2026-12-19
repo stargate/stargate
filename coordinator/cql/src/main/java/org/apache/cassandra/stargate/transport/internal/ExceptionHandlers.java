@@ -28,8 +28,8 @@ import io.netty.channel.unix.Errors;
 import java.io.IOException;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import org.apache.cassandra.metrics.ClientMetrics;
 import org.apache.cassandra.net.FrameEncoder;
+import org.apache.cassandra.stargate.metrics.ClientMetrics;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
@@ -62,20 +62,24 @@ public class ExceptionHandlers {
       if (ctx.channel().isOpen()) {
         UnexpectedChannelExceptionHandler handler =
             new UnexpectedChannelExceptionHandler(ctx.channel(), false);
-        ErrorMessage errorMessage = ErrorMessage.fromException(cause, handler);
-        Envelope response = errorMessage.encode(version);
+        ErrorMessage.WithStreamId withStreamId =
+            ErrorMessage.fromExceptionWithStreamId(cause, handler);
+        Envelope response = withStreamId.message.encode(version);
         FrameEncoder.Payload payload =
             allocator.allocate(true, CQLMessageHandler.envelopeSize(response.header));
+        boolean writeInitiated = false;
         try {
           response.encodeInto(payload.buffer);
           response.release();
           payload.finish();
           ChannelPromise promise = ctx.newPromise();
-          // On protocol exception, close the channel as soon as the message has been sent
-          if (isFatal(cause)) promise.addListener(future -> ctx.close());
+          // Close the channel once sent on fatal errors or when no stream id could be recovered
+          if (isFatal(cause) || !withStreamId.hasStreamId())
+            promise.addListener(future -> ctx.close());
+          writeInitiated = true;
           ctx.writeAndFlush(payload, promise);
         } finally {
-          payload.release();
+          if (!writeInitiated) payload.release();
           // Cassandra {4.0.10} Patched for stargate
           // JVMStabilityInspector.inspectThrowable(cause);
         }
@@ -94,6 +98,9 @@ public class ExceptionHandlers {
               TimeUnit.MINUTES,
               "Protocol exception with client networking: " + cause.getMessage());
         }
+      } else if (Throwables.anyCauseMatches(
+          cause, t -> t instanceof OversizedCQLMessageException)) {
+        NoSpamLogger.log(logger, NoSpamLogger.Level.INFO, 1, TimeUnit.MINUTES, cause.getMessage());
       } else if (Throwables.anyCauseMatches(cause, t -> t instanceof Errors.NativeIoException)) {
         ClientMetrics.instance.markUnknownException();
         logger.trace("Native exception in client networking", cause);

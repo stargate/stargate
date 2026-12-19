@@ -27,21 +27,20 @@ import io.netty.channel.Channel;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.TimeUnit;
-import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.exceptions.OverloadedException;
-import org.apache.cassandra.net.AbstractMessageHandler;
-import org.apache.cassandra.net.FrameDecoder;
-import org.apache.cassandra.net.FrameDecoder.IntactFrame;
 import org.apache.cassandra.net.FrameEncoder;
 import org.apache.cassandra.net.ResourceLimits;
 import org.apache.cassandra.net.ResourceLimits.Limit;
-import org.apache.cassandra.net.ShareableBytes;
+import org.apache.cassandra.stargate.exceptions.OverloadedException;
 import org.apache.cassandra.stargate.metrics.ClientMetrics;
 import org.apache.cassandra.stargate.metrics.ConnectionMetrics;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.stargate.transport.internal.Flusher.FlushItem.Framed;
 import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
+import org.apache.cassandra.stargate.transport.internal.net.AbstractMessageHandler;
+import org.apache.cassandra.stargate.transport.internal.net.FrameDecoder;
+import org.apache.cassandra.stargate.transport.internal.net.FrameDecoder.IntactFrame;
+import org.apache.cassandra.stargate.transport.internal.net.ShareableBytes;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -150,6 +149,15 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
           extracted.error(), buf, extracted.streamId(), extracted.bodyLength());
 
     Envelope.Header header = extracted.header();
+    if (header.bodySizeInBytes > buf.remaining() - Envelope.Header.LENGTH) {
+      ProtocolException error =
+          new ProtocolException(
+              String.format(
+                  "Invalid value for envelope header body length field: %d, the frame holds %d bytes of the body",
+                  header.bodySizeInBytes, buf.remaining() - Envelope.Header.LENGTH));
+      return handleProtocolException(error, buf, header.streamId, header.bodySizeInBytes);
+    }
+
     if (header.version != version) {
       ProtocolException error =
           new ProtocolException(
@@ -162,6 +170,14 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
 
     // max CQL message size defaults to 256mb, so should be safe to downcast
     int messageSize = Ints.checkedCast(header.bodySizeInBytes);
+    if (messageSize > maxMessageSize()) {
+      connectionMetrics.markRequestDiscarded();
+      handleError(buildOversizedCQLMessageException(header.bodySizeInBytes), header);
+      incrementReceivedMessageMetrics(messageSize);
+      buf.position(buf.position() + Envelope.Header.LENGTH + messageSize);
+      return true;
+    }
+
     if (throwOnOverload) {
       if (!acquireCapacity(header, endpointReserve, globalReserve)) {
         // discard the request and throw an exception
@@ -203,6 +219,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
     // hard fail if either :
     //  * the expectedMessageLength is < 0 as we're unable to  skip the remainder
     //    of the Envelope and attempt to read the next one
+    //  * the Envelope runs past the end of the frame, which holds whole Envelopes only
     //  * we hit a run of errors in the same frame. Some errors are recoverable
     //    as they have no effect on subsequent Envelopes, in which case we attempt
     //    to continue processing. If we start seeing consecutive errors we assume
@@ -211,9 +228,12 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
     //    (e.g. every Envelope has an invalid opcode, but is otherwise semantically
     //    intact), but this is a trade off.
     if (expectedMessageLength < 0
-        || ++consecutiveMessageErrors > DatabaseDescriptor.getConsecutiveMessageErrorsThreshold()) {
+        || expectedMessageLength > buf.remaining() - Envelope.Header.LENGTH
+        || ++consecutiveMessageErrors
+            > TransportDescriptor.getConsecutiveMessageErrorsThreshold()) {
       // transform the exception to a fatal one so the exception handler closes the channel
       if (!exception.isFatal()) exception = ProtocolException.toFatalException(exception);
+      decoder.discard();
       handleError(exception, streamId);
       return false;
     } else {
@@ -266,12 +286,13 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
       // Indicate that an error was encountered. Initially, we can continue to
       // process the current frame, but if we keep catching errors, we assume that
       // the whole frame payload is no good, stop processing and close the connection.
-      if (++consecutiveMessageErrors > DatabaseDescriptor.getConsecutiveMessageErrorsThreshold()) {
+      if (++consecutiveMessageErrors > TransportDescriptor.getConsecutiveMessageErrorsThreshold()) {
         if (!(e instanceof ProtocolException)) {
           logger.debug("Error decoding CQL message", e);
           e = new ProtocolException("Error encountered decoding CQL message: " + e.getMessage());
         }
         e = ProtocolException.toFatalException((ProtocolException) e);
+        decoder.discard();
         continueProcessing = false;
       }
       handleErrorAndRelease(e, request.header);
@@ -371,32 +392,44 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
       Envelope.Decoder.HeaderExtractionResult extracted = envelopeDecoder.extractHeader(buf);
       if (!extracted.isSuccess()) {
         // Hard fail on any decoding error as we can't trust the subsequent frames of
-        // the large message
-        handleError(ProtocolException.toFatalException(extracted.error()));
+        // the large message. The stream id is a best-effort value read before extraction
+        // failed, so route it back where possible rather than defaulting.
+        decoder.discard();
+        handleError(ProtocolException.toFatalException(extracted.error()), extracted.streamId());
         return false;
       }
 
       Envelope.Header header = extracted.header();
+      // the frames of a multi-frame envelope hold only that envelope
+      if (header.bodySizeInBytes < buf.remaining() - Envelope.Header.LENGTH) {
+        ProtocolException error =
+            new ProtocolException(
+                String.format(
+                    "Invalid value for envelope header body length field: %d, "
+                        + "its first frame holds %d bytes of the body",
+                    header.bodySizeInBytes, buf.remaining() - Envelope.Header.LENGTH));
+        decoder.discard();
+        handleError(ProtocolException.toFatalException(error), header.streamId);
+        return false;
+      }
+
       // max CQL message size defaults to 256mb, so should be safe to downcast
       int messageSize = Ints.checkedCast(header.bodySizeInBytes);
       receivedBytes += buf.remaining();
 
       LargeMessage largeMessage = new LargeMessage(header);
-      if (!acquireCapacity(header, endpointReserve, globalReserve)) {
-        // In the case of large messages, never stop processing incoming frames
-        // as this will halt the client meaning no further frames will be sent,
-        // leading to starvation.
-        // If the throwOnOverload option is set, don't process the message once
-        // read, return an error response to notify the client that resource
-        // limits have been exceeded. If the option isn't set, the only thing we
-        // can do is to consume the subsequent frames and process the message.
-        // Large and small messages are never interleaved for a single client, so
-        // we know that this client will finish sending the large message before
-        // anything else. Other clients sending small messages concurrently will
-        // be backpressured by the global resource limits. The server is still
-        // vulnerable to overload by multiple clients sending large messages
-        // concurrently.
-        if (throwOnOverload) {
+      if (messageSize > maxMessageSize()) {
+        connectionMetrics.markRequestDiscarded();
+        // Mark as too big so that discard the message after consuming any subsequent frames
+        largeMessage.markTooBig();
+      } else if (throwOnOverload) {
+        if (!acquireCapacity(header, endpointReserve, globalReserve)) {
+          // In the case of large messages, never stop processing incoming frames
+          // as this will halt the client meaning no further frames will be sent,
+          // leading to starvation.
+          // If the throwOnOverload option is set, don't process the message once
+          // read, return an error response to notify the client that resource
+          // limits have been exceeded.
           // discard the request and throw an exception
           connectionMetrics.markRequestDiscarded();
           logger.trace(
@@ -412,13 +445,44 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
           // after consuming any subsequent frames
           largeMessage.markOverloaded();
         }
+      } else if (!acquireCapacityAndQueueOnFailure(header, endpointReserve, globalReserve)) {
+        // messageSize <= maxMessageSize() <= both in-flight limits, so releasing in-flight
+        // capacity will satisfy this request
+        return false;
       }
-      this.largeMessage = largeMessage;
-      largeMessage.supply(frame);
+
+      supplyFirstFrameOfLargeMessage(largeMessage, frame);
       return true;
     } catch (Exception e) {
       throw new IOException("Error decoding CQL Message", e);
     }
+  }
+
+  @Override
+  protected void processFrameBeyondLargeMessage(FrameDecoder.Frame frame) {
+    LargeMessage largeMessage = (LargeMessage) this.largeMessage;
+    ProtocolException error =
+        new ProtocolException(
+            String.format(
+                "Invalid frame of a multi-frame envelope: %d bytes, "
+                    + "%d bytes of the envelope are left",
+                frame.frameSize, largeMessage.remaining()));
+    decoder.discard();
+    handleError(ProtocolException.toFatalException(error), largeMessage.streamId());
+  }
+
+  /** The largest body size, in bytes, of a message that is processed. */
+  protected long maxMessageSize() {
+    return TransportDescriptor.getNativeTransportMaxMessageSizeInBytes();
+  }
+
+  private OversizedCQLMessageException buildOversizedCQLMessageException(long messageBodySize) {
+    return new OversizedCQLMessageException(
+        "CQL Message of size "
+            + messageBodySize
+            + " bytes exceeds allowed maximum of "
+            + maxMessageSize()
+            + " bytes");
   }
 
   protected String id() {
@@ -466,10 +530,11 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
     if (!frame.isSelfContained) {
       if (null == largeMessage) // first frame of a large message
       receivedBytes += frame.frameSize;
-      else // subsequent frame of a large message
-      processSubsequentFrameOfLargeMessage(frame);
+      else if (!processSubsequentFrameOfLargeMessage(frame)) // subsequent frame of a large message
+      return; // the frame ran past the end of the message, which failed the connection
     }
 
+    decoder.discard();
     handleError(ProtocolException.toFatalException(new ProtocolException(error)));
   }
 
@@ -489,9 +554,18 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
     private static final long EXPIRES_AT = Long.MAX_VALUE;
 
     private boolean overloaded = false;
+    private boolean tooBig = false;
 
     private LargeMessage(Envelope.Header header) {
       super(envelopeSize(header), header, EXPIRES_AT, false);
+    }
+
+    private int remaining() {
+      return size - received;
+    }
+
+    private int streamId() {
+      return header.streamId;
     }
 
     private Envelope assembleFrame() {
@@ -516,18 +590,54 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
       overloaded = true;
     }
 
+    private void markTooBig() {
+      this.tooBig = true;
+    }
+
+    @Override
+    protected void onIntactFrame(IntactFrame frame) {
+      if (tooBig || overloaded)
+        // we do not want to add the frame to buffers (to not consume a lot of memory and throw it
+        // away later
+        frame.consume();
+      else super.onIntactFrame(frame);
+    }
+
     protected void onComplete() {
-      if (overloaded)
-        handleErrorAndRelease(
+      // the corrupt frame released the capacity, and the fatal error sent for it answers the
+      // request
+      if (isCorrupt) return;
+
+      if (tooBig) handleError(buildOversizedCQLMessageException(header.bodySizeInBytes), header);
+      else if (overloaded)
+        handleError(
             new OverloadedException(
                 "Server is in overloaded state. " + "Cannot accept more requests at this point"),
             header);
-      else if (!isCorrupt) processRequest(assembleFrame());
+      else {
+        Envelope request = assembleFrame();
+        // processRequest releases the capacity, also on a fatal error, which discards the decoder
+        // and can run its close, and the handler's abort, from within processRequest
+        CQLMessageHandler.this.largeMessage = null;
+        try {
+          processRequest(request);
+        } finally {
+          // the request is decoded by now, and its body is a view of the buffers
+          releaseBuffers();
+        }
+      }
     }
 
     protected void abort() {
       if (!isCorrupt)
         releaseBuffersAndCapacity(); // release resources if in normal state when abort() is invoked
+    }
+
+    /** Only the body size is acquired, and nothing for a message that is too big or overloaded. */
+    @Override
+    protected void releaseBuffersAndCapacity() {
+      releaseBuffers();
+      if (!tooBig && !overloaded) releaseCapacity(Ints.checkedCast(header.bodySizeInBytes));
     }
   }
 }

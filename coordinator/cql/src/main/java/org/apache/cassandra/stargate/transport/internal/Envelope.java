@@ -19,7 +19,6 @@
 package org.apache.cassandra.stargate.transport.internal;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Preconditions;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandler.Sharable;
@@ -32,7 +31,7 @@ import java.nio.ByteBuffer;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.function.IntPredicate;
-import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.stargate.exceptions.InvalidRequestException;
 import org.apache.cassandra.stargate.metrics.ClientMetrics;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
@@ -174,17 +173,30 @@ public class Envelope {
   }
 
   public static class Decoder extends ByteToMessageDecoder {
-    private static final int MAX_TOTAL_LENGTH =
-        TransportDescriptor.getNativeTransportMaxFrameSize();
+    private final long maxTotalLength;
+    private final long maxStartupTotalLength;
 
     private boolean discardingTooLongMessage;
     private long tooLongTotalLength;
+    private long tooLongMaxLength;
+    private Message.Type tooLongType;
     private long bytesToDiscard;
     private int tooLongStreamId;
+    private boolean discardingAfterInvalidHeader;
     private final IntPredicate protocolFilter;
 
     public Decoder(IntPredicate protocolFilter) {
+      this(protocolFilter, TransportDescriptor.getNativeTransportMaxFrameSize());
+    }
+
+    public Decoder(IntPredicate protocolFilter, long maxTotalLength) {
+      this(protocolFilter, maxTotalLength, maxTotalLength);
+    }
+
+    public Decoder(IntPredicate protocolFilter, long maxTotalLength, long maxStartupTotalLength) {
       this.protocolFilter = protocolFilter;
+      this.maxTotalLength = maxTotalLength;
+      this.maxStartupTotalLength = maxStartupTotalLength;
     }
 
     /**
@@ -196,7 +208,7 @@ public class Envelope {
      *   <li>The input is a ByteBuffer rather than a ByteBuf
      *   <li>This cannot return null, as V5 always deals with entire CQL messages. Coalescing of
      *       bytes off the wire happens at the layer below, in {@link
-     *       org.apache.cassandra.net.FrameDecoder}
+     *       org.apache.cassandra.stargate.transport.internal.net.FrameDecoder}
      *   <li>This method never throws {@link ProtocolException}. Instead, a subclass of {@link
      *       HeaderExtractionResult} is returned which may provide either a {@link Header} or a
      *       {@link ProtocolException},depending on the result of its {@link
@@ -207,18 +219,23 @@ public class Envelope {
      * @return The result of attempting to extract a header from the input buffer.
      */
     HeaderExtractionResult extractHeader(ByteBuffer buffer) {
-      Preconditions.checkArgument(
-          buffer.remaining() >= Header.LENGTH,
-          "Undersized buffer supplied. Expected %s, actual %s",
-          Header.LENGTH,
-          buffer.remaining());
+      // with no body length to skip, the caller treats this as a fatal error
+      if (buffer.remaining() < Header.LENGTH)
+        return new HeaderExtractionResult.Error(
+            new ProtocolException(
+                String.format(
+                    "Incomplete envelope header: %d of %d bytes",
+                    buffer.remaining(), Header.LENGTH)),
+            0,
+            -1);
+
       int idx = buffer.position();
       int firstByte = buffer.get(idx++);
       int versionNum = firstByte & PROTOCOL_VERSION_MASK;
       int flags = buffer.get(idx++);
       int streamId = buffer.getShort(idx);
       idx += 2;
-      int opcode = buffer.get(idx++);
+      int opcode = buffer.get(idx++) & 0xFF;
       long bodyLength = buffer.getInt(idx);
 
       // if a negative length is read, return error but report length as 0 so we don't attempt to
@@ -244,6 +261,16 @@ public class Envelope {
                 protocolFilter);
         decodedFlags = decodeFlags(version, flags);
         type = Message.Type.fromOpcode(opcode, direction);
+        long totalLength = Header.LENGTH + bodyLength;
+        if (type == Message.Type.STARTUP && totalLength > maxStartupTotalLength) {
+          return new HeaderExtractionResult.Error(
+              new ProtocolException(
+                  String.format(
+                      "Request is too big: length %d exceeds maximum allowed length %d.",
+                      totalLength, maxStartupTotalLength)),
+              streamId,
+              bodyLength);
+        }
         return new HeaderExtractionResult.Success(
             new Header(version, decodedFlags, streamId, type, bodyLength));
       } catch (ProtocolException e) {
@@ -337,6 +364,11 @@ public class Envelope {
         return null;
       }
 
+      if (discardingAfterInvalidHeader) {
+        buffer.skipBytes(buffer.readableBytes());
+        return null;
+      }
+
       int readableBytes = buffer.readableBytes();
       if (readableBytes == 0) return null;
 
@@ -348,38 +380,68 @@ public class Envelope {
       int firstByte = buffer.getByte(idx++);
       Message.Direction direction = Message.Direction.extractFromVersion(firstByte);
       int versionNum = firstByte & PROTOCOL_VERSION_MASK;
-      ProtocolVersion version =
-          ProtocolVersion.decode(
-              versionNum,
-              TransportDescriptor.getNativeTransportAllowOlderProtocols(),
-              protocolFilter);
+      ProtocolVersion version = null;
+      ProtocolException versionError = null;
+      try {
+        version =
+            ProtocolVersion.decode(
+                versionNum,
+                TransportDescriptor.getNativeTransportAllowOlderProtocols(),
+                protocolFilter);
+      } catch (ProtocolException e) {
+        // defer throw to attempt to extract the stream id
+        versionError = e;
+      }
 
-      // Wait until we have the complete header
-      if (readableBytes < Header.LENGTH) return null;
+      // Wait until we have the complete header. A refused version uses that version's header
+      // layout, which is one byte shorter for v1 and v2.
+      boolean shortHeader =
+          versionError != null
+              && versionNum >= ProtocolVersion.V1.asInt()
+              && versionNum < ProtocolVersion.V3.asInt();
+      if (readableBytes < (shortHeader ? Header.LENGTH - 1 : Header.LENGTH)) {
+        // without a complete header there is no stream id to answer on
+        if (versionError != null) throw invalidHeader(buffer, versionError);
+        return null;
+      }
 
       int flags = buffer.getByte(idx++);
-      EnumSet<Header.Flag> decodedFlags = decodeFlags(version, flags);
-
+      if (versionError != null) {
+        // protocol versions 1 and 2 use a shorter header with a single-byte stream id
+        int recoveredStreamId = shortHeader ? buffer.getByte(idx) : buffer.getShort(idx);
+        throw ErrorMessage.wrap(invalidHeader(buffer, versionError), recoveredStreamId);
+      }
       int streamId = buffer.getShort(idx);
+
+      EnumSet<Header.Flag> decodedFlags;
+      try {
+        decodedFlags = decodeFlags(version, flags);
+      } catch (ProtocolException e) {
+        throw ErrorMessage.wrap(invalidHeader(buffer, e), streamId);
+      }
+
       idx += 2;
 
       // This throws a protocol exceptions if the opcode is unknown
       Message.Type type;
       try {
-        type = Message.Type.fromOpcode(buffer.getByte(idx++), direction);
+        type = Message.Type.fromOpcode(buffer.getUnsignedByte(idx++), direction);
       } catch (ProtocolException e) {
-        throw ErrorMessage.wrap(e, streamId);
+        throw ErrorMessage.wrap(invalidHeader(buffer, e), streamId);
       }
 
       long bodyLength = buffer.getUnsignedInt(idx);
       idx += Header.BODY_LENGTH_SIZE;
 
+      long maxLength = type == Message.Type.STARTUP ? maxStartupTotalLength : maxTotalLength;
       long totalLength = bodyLength + Header.LENGTH;
-      if (totalLength > MAX_TOTAL_LENGTH) {
+      if (totalLength > maxLength) {
         // Enter the discard mode and discard everything received so far.
         discardingTooLongMessage = true;
         tooLongStreamId = streamId;
         tooLongTotalLength = totalLength;
+        tooLongMaxLength = maxLength;
+        tooLongType = type;
         bytesToDiscard = discard(buffer, totalLength);
         if (bytesToDiscard <= 0) fail();
         return null;
@@ -398,6 +460,27 @@ public class Envelope {
       buffer.readerIndex(idx);
 
       return new Envelope(new Header(version, decodedFlags, streamId, type, bodyLength), body);
+    }
+
+    // Nothing after a header that can't be decoded is processed: the input is dropped and the error
+    // is fatal, so the connection is closed once the error has been sent. A silent error stays
+    // silent.
+    private ProtocolException invalidHeader(ByteBuf buffer, ProtocolException e) {
+      discardingAfterInvalidHeader = true;
+      buffer.skipBytes(buffer.readableBytes());
+      if (!e.isSilent()) return ProtocolException.toFatalException(e);
+
+      return new ProtocolException(e.getMessage(), e.getForcedProtocolVersion()) {
+        @Override
+        public boolean isFatal() {
+          return true;
+        }
+
+        @Override
+        public boolean isSilent() {
+          return true;
+        }
+      };
     }
 
     private EnumSet<Header.Flag> decodeFlags(ProtocolVersion version, int flags) {
@@ -422,13 +505,19 @@ public class Envelope {
     private void fail() {
       // Reset to the initial state and throw the exception
       long tooLongTotalLength = this.tooLongTotalLength;
+      long tooLongMaxLength = this.tooLongMaxLength;
+      boolean tooLongStartup = this.tooLongType == Message.Type.STARTUP;
       this.tooLongTotalLength = 0;
+      this.tooLongMaxLength = 0;
+      this.tooLongType = null;
       discardingTooLongMessage = false;
       String msg =
           String.format(
               "Request is too big: length %d exceeds maximum allowed length %d.",
-              tooLongTotalLength, MAX_TOTAL_LENGTH);
-      throw ErrorMessage.wrap(new InvalidRequestException(msg), tooLongStreamId);
+              tooLongTotalLength, tooLongMaxLength);
+      RuntimeException error =
+          tooLongStartup ? new ProtocolException(msg) : new InvalidRequestException(msg);
+      throw ErrorMessage.wrap(error, tooLongStreamId);
     }
   }
 
@@ -478,7 +567,11 @@ public class Envelope {
         return;
       }
 
-      results.add(compressor.decompress(source));
+      try {
+        results.add(compressor.decompress(source));
+      } catch (Throwable ex) {
+        throw ErrorMessage.wrap(ex, source.header.streamId);
+      }
     }
   }
 

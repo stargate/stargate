@@ -38,12 +38,20 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
-import org.apache.cassandra.net.*;
+import org.apache.cassandra.net.FrameEncoder;
+import org.apache.cassandra.net.FrameEncoderCrc;
+import org.apache.cassandra.net.FrameEncoderLZ4;
 import org.apache.cassandra.stargate.config.EncryptionOptions;
 import org.apache.cassandra.stargate.security.SSLFactory;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.stargate.transport.internal.messages.StartupMessage;
+import org.apache.cassandra.stargate.transport.internal.net.AbstractMessageHandler;
+import org.apache.cassandra.stargate.transport.internal.net.BufferPoolAllocator;
+import org.apache.cassandra.stargate.transport.internal.net.FrameDecoder;
+import org.apache.cassandra.stargate.transport.internal.net.FrameDecoderCrc;
+import org.apache.cassandra.stargate.transport.internal.net.FrameDecoderLZ4;
+import org.apache.cassandra.stargate.transport.internal.net.GlobalBufferPoolAllocator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,6 +76,7 @@ public class PipelineConfigurator {
   // Names of handlers used regardless of protocol version
   private static final String CONNECTION_LIMIT_HANDLER = "connectionLimitHandler";
   private static final String IDLE_STATE_HANDLER = "idleStateHandler";
+  private static final String AUTH_TIMEOUT_HANDLER = "authTimeoutHandler";
   private static final String INITIAL_HANDLER = "initialHandler";
   private static final String EXCEPTION_HANDLER = "exceptionHandler";
   private static final String DEBUG_HANDLER = "debugHandler";
@@ -252,6 +261,10 @@ public class PipelineConfigurator {
           });
     }
 
+    long authTimeout = TransportDescriptor.nativeTransportAuthTimeout();
+    if (authTimeout > 0)
+      pipeline.addLast(AUTH_TIMEOUT_HANDLER, new AuthenticationTimeoutHandler(authTimeout));
+
     if (USE_PROXY_PROTOCOL) {
       pipeline.addLast(PROXY_PROTOCOL, new HAProxyProtocolDetectingDecoder());
     }
@@ -259,10 +272,10 @@ public class PipelineConfigurator {
     if (DEBUG) pipeline.addLast(DEBUG_HANDLER, new LoggingHandler(LogLevel.INFO));
 
     pipeline.addLast(ENVELOPE_ENCODER, Envelope.Encoder.instance);
+    Envelope.Decoder initialDecoder =
+        new Envelope.Decoder(protocolFilter, StartupMessage.maxEncodedSize());
     pipeline.addLast(
-        INITIAL_HANDLER,
-        new InitialConnectionHandler(
-            new Envelope.Decoder(protocolFilter), connectionFactory, this));
+        INITIAL_HANDLER, new InitialConnectionHandler(initialDecoder, connectionFactory, this));
     // The exceptionHandler will take care of handling exceptionCaught(...) events while still
     // running
     // on the same EventLoop as all previous added handlers in the pipeline. This is important as
@@ -294,10 +307,7 @@ public class PipelineConfigurator {
 
     // CQL level encoders/decoders
     Message.Decoder<Message.Request> messageDecoder = messageDecoder();
-    Envelope.Decoder envelopeDecoder =
-        new Envelope.Decoder(
-            ProtocolVersion
-                .ALLOW_ALL_FILTER); // at this point, the protocol version is already selected
+    Envelope.Decoder envelopeDecoder = newEnvelopeDecoder();
 
     // Any non-fatal errors caught in CQLMessageHandler propagate back to the client
     // via the pipeline. Firing the exceptionCaught event on an inbound handler context
@@ -383,12 +393,7 @@ public class PipelineConfigurator {
   public void configureLegacyPipeline(
       ChannelHandlerContext ctx, ClientResourceLimits.Allocator limits) {
     ChannelPipeline pipeline = ctx.channel().pipeline();
-    pipeline.addBefore(
-        ENVELOPE_ENCODER,
-        ENVELOPE_DECODER,
-        new Envelope.Decoder(
-            ProtocolVersion
-                .ALLOW_ALL_FILTER)); // at this point, the protocol version is already selected
+    pipeline.addBefore(ENVELOPE_ENCODER, ENVELOPE_DECODER, newEnvelopeDecoder());
     pipeline.addBefore(INITIAL_HANDLER, MESSAGE_DECOMPRESSOR, Envelope.Decompressor.instance);
     pipeline.addBefore(INITIAL_HANDLER, MESSAGE_COMPRESSOR, Envelope.Compressor.instance);
     pipeline.addBefore(INITIAL_HANDLER, MESSAGE_DECODER, PreV5Handlers.ProtocolDecoder.instance);
@@ -399,5 +404,12 @@ public class PipelineConfigurator {
         new PreV5Handlers.LegacyDispatchHandler(dispatcher, limits));
     pipeline.remove(INITIAL_HANDLER);
     onNegotiationComplete(pipeline);
+  }
+
+  private Envelope.Decoder newEnvelopeDecoder() {
+    return new Envelope.Decoder(
+        ProtocolVersion.ALLOW_ALL_FILTER,
+        TransportDescriptor.getNativeTransportMaxFrameSize(),
+        StartupMessage.maxEncodedSize());
   }
 }
