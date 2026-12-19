@@ -27,11 +27,15 @@ import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import org.apache.cassandra.net.FrameEncoderCrc;
+import org.apache.cassandra.stargate.exceptions.InvalidRequestException;
+import org.apache.cassandra.stargate.exceptions.OverloadedException;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.stargate.transport.internal.CqlTestChannel.HoldingConfigurator;
 import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
+import org.apache.cassandra.stargate.transport.internal.messages.StartupMessage;
 import org.apache.cassandra.utils.memory.BufferPool;
 import org.apache.cassandra.utils.memory.BufferPools;
 import org.junit.jupiter.api.BeforeEach;
@@ -96,6 +100,87 @@ public class CQLConnectionTest {
       assertThat(channel.isOpen()).isTrue();
       assertThat(protocolExceptions()).isEqualTo(protocolExceptions + 1);
     } finally {
+      configurator.releaseAll();
+      channel.close();
+    }
+  }
+
+  @Test
+  public void testOverloadedV4RequestIsAnsweredWithOverloadedError() throws Exception {
+    testOverloadedRequest(ProtocolVersion.V4);
+  }
+
+  @Test
+  public void testOverloadedV5RequestIsAnsweredWithOverloadedError() throws Exception {
+    testOverloadedRequest(ProtocolVersion.V5);
+  }
+
+  @Test
+  public void testOversizedV4RequestIsAnsweredWithInvalidError() throws Exception {
+    CqlTestChannel channel = new CqlTestChannel();
+    try {
+      assertThat(channel.startup(ProtocolVersion.V4).type).isEqualTo(Message.Type.READY);
+      int bodyLength = TransportDescriptor.getNativeTransportMaxFrameSize();
+      ByteBuf header = Unpooled.buffer(Envelope.Header.LENGTH);
+      header.writeByte(ProtocolVersion.V4.asInt());
+      header.writeByte(0);
+      header.writeShort(5);
+      header.writeByte(Message.Type.OPTIONS.opcode);
+      header.writeInt(bodyLength);
+      channel.writeInbound(header);
+
+      byte[] chunk = new byte[64 * 1024];
+      int remaining = bodyLength;
+      while (remaining > 0) {
+        int n = Math.min(remaining, chunk.length);
+        channel.writeInbound(Unpooled.wrappedBuffer(chunk, 0, n));
+        remaining -= n;
+      }
+
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      ErrorMessage error = (ErrorMessage) responses.get(0);
+      assertThat(error.getStreamId()).isEqualTo(5);
+      assertThat(error.error)
+          .isInstanceOf(InvalidRequestException.class)
+          .hasMessageContaining("Request is too big");
+    } finally {
+      channel.close();
+    }
+  }
+
+  private void testOverloadedRequest(ProtocolVersion version) throws Exception {
+    long endpointLimit = ClientResourceLimits.getEndpointLimit();
+    int queueCapacity = TransportDescriptor.getNativeTransportReceiveQueueCapacityInBytes();
+    HoldingConfigurator configurator = new HoldingConfigurator();
+    CqlTestChannel channel = new CqlTestChannel(configurator);
+    ClientResourceLimits.Allocator held =
+        ClientResourceLimits.getAllocatorForEndpoint(CqlTestChannel.PEER);
+    boolean allocated = false;
+    try {
+      // a V5 connection takes capacity from the endpoint once its own queue is full
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(0);
+      Map<String, String> options = CqlTestChannel.startupOptions();
+      options.put(StartupMessage.THROW_ON_OVERLOAD, "1");
+      assertThat(channel.startup(version, options).type).isEqualTo(Message.Type.READY);
+      ClientResourceLimits.setEndpointLimit(150);
+      held.allocate(100);
+      allocated = true;
+      Envelope request = options(1, 100, version);
+      if (version.isGreaterOrEqualTo(ProtocolVersion.V5)) channel.send(request);
+      else channel.sendUnframed(request);
+
+      List<Message.Response> responses = channel.responses();
+      assertThat(responses).hasSize(1);
+      ErrorMessage error = (ErrorMessage) responses.get(0);
+      assertThat(error.getStreamId()).isEqualTo(1);
+      assertThat(error.error).isInstanceOf(OverloadedException.class);
+      assertThat(configurator.held).isEmpty();
+    } finally {
+      if (allocated) held.release(100);
+      held.release();
+      ClientResourceLimits.setEndpointLimit(endpointLimit);
+      TransportDescriptor.setNativeTransportReceiveQueueCapacityInBytes(queueCapacity);
       configurator.releaseAll();
       channel.close();
     }
