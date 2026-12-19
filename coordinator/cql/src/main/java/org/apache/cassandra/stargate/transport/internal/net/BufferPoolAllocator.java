@@ -102,17 +102,17 @@ public abstract class BufferPoolAllocator extends AbstractByteBufAllocator {
     public ByteBuf capacity(int newCapacity) {
       if (newCapacity == capacity()) return this;
 
-      ByteBuf newBuffer = super.capacity(newCapacity);
-      ByteBuffer nioBuffer = newBuffer.nioBuffer(0, newBuffer.capacity());
-
-      bufferPool.put(wrapped);
-      wrapped = nioBuffer;
-      return newBuffer;
+      ByteBuffer previous = wrapped;
+      super.capacity(newCapacity);
+      bufferPool.put(previous);
+      return this;
     }
 
     @Override
     protected ByteBuffer allocateDirect(int initialCapacity) {
-      return bufferPool.getAtLeast(initialCapacity, BufferType.OFF_HEAP);
+      // The pool must get back this allocation, not a view of it.
+      wrapped = bufferPool.getAtLeast(initialCapacity, BufferType.OFF_HEAP);
+      return wrapped;
     }
 
     @Override
