@@ -256,6 +256,15 @@ public class TransportDescriptor {
     return conf.native_transport_idle_timeout_in_ms;
   }
 
+  public static long nativeTransportAuthTimeout() {
+    return conf.native_transport_auth_timeout_in_ms;
+  }
+
+  @VisibleForTesting
+  public static void setNativeTransportAuthTimeout(long nativeTransportAuthTimeout) {
+    conf.native_transport_auth_timeout_in_ms = nativeTransportAuthTimeout;
+  }
+
   public static boolean useNativeTransportLegacyFlusher() {
     return conf.native_transport_flush_in_batches_legacy;
   }

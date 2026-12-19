@@ -128,7 +128,7 @@ public class ServerConnection extends Connection {
       case ESTABLISHED:
         if (requestType == Message.Type.STARTUP) {
           if (responseType == Message.Type.AUTHENTICATE) stage = ConnectionStage.AUTHENTICATING;
-          else if (responseType == Message.Type.READY) stage = ConnectionStage.READY;
+          else if (responseType == Message.Type.READY) authenticationComplete();
         }
         break;
       case AUTHENTICATING:
@@ -136,7 +136,7 @@ public class ServerConnection extends Connection {
         assert requestType == Message.Type.AUTH_RESPONSE || requestType == Message.Type.CREDENTIALS;
 
         if (responseType == Message.Type.READY || responseType == Message.Type.AUTH_SUCCESS) {
-          stage = ConnectionStage.READY;
+          authenticationComplete();
           // we won't use the authenticator again, null it so that it can be GC'd
           saslNegotiator = null;
         }
@@ -146,6 +146,23 @@ public class ServerConnection extends Connection {
       default:
         throw new AssertionError();
     }
+  }
+
+  private void authenticationComplete() {
+    stage = ConnectionStage.READY;
+    Channel channel = channel();
+    Runnable completion =
+        () -> {
+          AuthenticationTimeoutHandler handler =
+              channel.pipeline().get(AuthenticationTimeoutHandler.class);
+
+          if (handler != null)
+            handler.markAuthenticationComplete(channel.pipeline().context(handler));
+        };
+
+    // keep handler removal strictly on event loop to avoid race with timeout task
+    if (channel.eventLoop().inEventLoop()) completion.run();
+    else channel.eventLoop().execute(completion);
   }
 
   public Authenticator.SaslNegotiator getSaslNegotiator() {

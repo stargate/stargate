@@ -50,6 +50,7 @@ public class Config {
   public volatile int consecutive_message_errors_threshold = 1;
 
   public long native_transport_idle_timeout_in_ms = 0L;
+  public volatile long native_transport_auth_timeout_in_ms = 15000L;
 
   @JsonSetter(nulls = Nulls.FAIL)
   public EncryptionOptions client_encryption_options = new EncryptionOptions();

@@ -76,6 +76,7 @@ public class PipelineConfigurator {
   // Names of handlers used regardless of protocol version
   private static final String CONNECTION_LIMIT_HANDLER = "connectionLimitHandler";
   private static final String IDLE_STATE_HANDLER = "idleStateHandler";
+  private static final String AUTH_TIMEOUT_HANDLER = "authTimeoutHandler";
   private static final String INITIAL_HANDLER = "initialHandler";
   private static final String EXCEPTION_HANDLER = "exceptionHandler";
   private static final String DEBUG_HANDLER = "debugHandler";
@@ -259,6 +260,10 @@ public class PipelineConfigurator {
             }
           });
     }
+
+    long authTimeout = TransportDescriptor.nativeTransportAuthTimeout();
+    if (authTimeout > 0)
+      pipeline.addLast(AUTH_TIMEOUT_HANDLER, new AuthenticationTimeoutHandler(authTimeout));
 
     if (USE_PROXY_PROTOCOL) {
       pipeline.addLast(PROXY_PROTOCOL, new HAProxyProtocolDetectingDecoder());

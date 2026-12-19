@@ -17,6 +17,7 @@
 package org.apache.cassandra.stargate.transport.internal;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -24,7 +25,10 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.stargate.db.AuthenticatedUser;
 import io.stargate.db.Authenticator;
 import io.stargate.db.Persistence;
 import io.stargate.db.metrics.api.ClientInfoMetricsTagProvider;
@@ -113,6 +117,60 @@ class CqlTestChannel extends EmbeddedChannel {
     Authenticator authenticator = mock(Authenticator.class);
     when(persistence.getAuthenticator()).thenReturn(authenticator);
     return persistence;
+  }
+
+  static Persistence authPersistence() {
+    Persistence persistence = persistence();
+    Authenticator authenticator = persistence.getAuthenticator();
+    when(authenticator.requireAuthentication()).thenReturn(true);
+    when(authenticator.getInternalClassName()).thenReturn("TestAuthenticator");
+    Authenticator.SaslNegotiator negotiator = mock(Authenticator.SaslNegotiator.class);
+    when(negotiator.evaluateResponse(any())).thenReturn(new byte[0]);
+    when(negotiator.isComplete()).thenReturn(true);
+    AuthenticatedUser user = mock(AuthenticatedUser.class);
+    when(negotiator.getAuthenticatedUser()).thenReturn(user);
+    when(authenticator.newSaslNegotiator(any(), any())).thenReturn(negotiator);
+    doAnswer(
+            inv -> {
+              ((Runnable) inv.getArgument(0)).run();
+              return null;
+            })
+        .when(persistence)
+        .executeAuthResponse(any());
+    return persistence;
+  }
+
+  static PipelineConfigurator newConfigurator() {
+    return new PipelineConfigurator(false, false, false, UNENCRYPTED, () -> v -> true);
+  }
+
+  static EmbeddedChannel newPipelineChannel(
+      InetAddress peer, Persistence persistence, boolean suppressFlush) throws Exception {
+    EmbeddedChannel channel =
+        new EmbeddedChannel(false, false) {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            return new InetSocketAddress(peer, 9042);
+          }
+        };
+    newConfigurator()
+        .configureInitialPipeline(
+            channel,
+            (ch, proxy, version) ->
+                new ServerConnection(
+                    ch, 9042, proxy, version, (c, connection) -> {}, persistence, null),
+            v -> true);
+    if (suppressFlush) {
+      channel
+          .pipeline()
+          .addFirst(
+              new ChannelOutboundHandlerAdapter() {
+                @Override
+                public void flush(ChannelHandlerContext ctx) {}
+              });
+    }
+    channel.register();
+    return channel;
   }
 
   static Map<String, String> startupOptions() {

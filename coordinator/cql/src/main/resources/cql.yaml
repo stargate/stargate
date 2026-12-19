@@ -88,6 +88,11 @@ native_transport_allow_older_protocols: true
 # Idle connection timeouts are disabled by default.
 # native_transport_idle_timeout_in_ms: 60000
 
+# Controls how long a client connection is allowed to remain unauthenticated before being closed.
+# The timeout covers connection setup (TLS negotiation, STARTUP, and authentication) and is removed
+# once the connection reaches READY. Set to 0 to disable.
+# native_transport_auth_timeout_in_ms: 15000
+
 # The maximum size of a single V5 native protocol request body in bytes.
 # Must be non-negative and no greater than native_transport_max_concurrent_requests_in_bytes
 # or native_transport_max_concurrent_requests_in_bytes_per_ip.
