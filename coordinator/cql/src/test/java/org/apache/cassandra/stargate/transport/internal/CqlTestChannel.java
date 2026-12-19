@@ -85,6 +85,7 @@ class CqlTestChannel extends EmbeddedChannel {
   private static final EncryptionOptions.TlsEncryptionPolicy UNENCRYPTED =
       EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED;
 
+  static final SimpleMeterRegistry METER_REGISTRY = new SimpleMeterRegistry();
   private static boolean configured;
 
   /** Applies the default CQL transport settings and initializes the client metrics, once. */
@@ -94,10 +95,7 @@ class CqlTestChannel extends EmbeddedChannel {
       configured = true;
     }
     ClientMetrics.instance.init(
-        Collections.emptyList(),
-        new SimpleMeterRegistry(),
-        ClientInfoMetricsTagProvider.DEFAULT,
-        0);
+        Collections.emptyList(), METER_REGISTRY, ClientInfoMetricsTagProvider.DEFAULT, 0);
   }
 
   static Persistence persistence() {

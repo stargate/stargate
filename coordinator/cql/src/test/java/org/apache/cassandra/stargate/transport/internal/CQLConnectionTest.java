@@ -75,6 +75,7 @@ public class CQLConnectionTest {
     // a request with an unknown opcode is answered with an error, and the next one is processed
     HoldingConfigurator configurator = new HoldingConfigurator();
     CqlTestChannel channel = startedChannel(configurator);
+    double protocolExceptions = protocolExceptions();
     try {
       ByteBuffer invalid = CqlTestChannel.bytes(options(1, 10));
       invalid.put(4, (byte) 99);
@@ -93,10 +94,18 @@ public class CQLConnectionTest {
       assertThat(configurator.held).hasSize(1);
       assertThat(configurator.held.peek().request.getStreamId()).isEqualTo(2);
       assertThat(channel.isOpen()).isTrue();
+      assertThat(protocolExceptions()).isEqualTo(protocolExceptions + 1);
     } finally {
       configurator.releaseAll();
       channel.close();
     }
+  }
+
+  static double protocolExceptions() {
+    return CqlTestChannel.METER_REGISTRY
+        .get("cql.org.apache.cassandra.metrics.Client.ProtocolException")
+        .counter()
+        .count();
   }
 
   static CqlTestChannel startedChannel(PipelineConfigurator configurator) throws Exception {
