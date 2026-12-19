@@ -78,7 +78,7 @@ class IdempotencyAnalyzerTest extends BaseCassandraTest {
             .build();
 
     KeyspaceMetadata keyspaceMetadata =
-        KeyspaceMetadata.create("ks1", KeyspaceParams.local(), Tables.of(tableMetadata));
+        KeyspaceMetadata.create("ks1", KeyspaceParams.simple(1), Tables.of(tableMetadata));
     if (Schema.instance.getKeyspaceMetadata("ks1") == null) {
       Schema.instance.transform(schema -> schema.withAddedOrUpdated(keyspaceMetadata));
     }

@@ -403,7 +403,7 @@
                 </goals>
                 <configuration>
                   <systemPropertyVariables>
-                    <ccm.version>4.1.3</ccm.version>
+                    <ccm.version>4.1.12</ccm.version>
                     <stargate.test.nodes>1</stargate.test.nodes>
                     <stargate.test.persistence.module>persistence-cassandra-4.1</stargate.test.persistence.module>
                     <stargate.test.backend.vsearch>false</stargate.test.backend.vsearch>
