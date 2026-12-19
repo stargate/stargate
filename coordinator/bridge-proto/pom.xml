@@ -61,7 +61,8 @@
           <protoSourceRoot>proto</protoSourceRoot>
           <protocArtifact>com.google.protobuf:protoc:3.18.3:exe:${os.detected.classifier}</protocArtifact>
           <pluginId>grpc-java</pluginId>
-          <pluginArtifact>io.grpc:protoc-gen-grpc-java:${grpc.version}:exe:${os.detected.classifier}</pluginArtifact>
+          <!-- Keep generated stubs compatible with the grpc-stub version bundled by Quarkus in apis/ -->
+          <pluginArtifact>io.grpc:protoc-gen-grpc-java:1.69.1:exe:${os.detected.classifier}</pluginArtifact>
         </configuration>
         <executions>
           <execution>

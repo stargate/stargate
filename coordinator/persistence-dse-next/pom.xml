@@ -127,6 +127,10 @@
       <artifactId>java-driver-shaded-guava</artifactId>
       <scope>provided</scope>
     </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+    </dependency>
     <!-- 3rd party dependencies -->
     <dependency>
       <groupId>org.immutables</groupId>
