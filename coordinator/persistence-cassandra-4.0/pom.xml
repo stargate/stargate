@@ -13,8 +13,8 @@
   <name>Stargate - Coordinator - Persistence C* 4.0</name>
   <properties>
     <!-- If you update this, make sure to keep `cassandra.bundled-driver.version` in sync -->
-    <!-- 4.0.18 depends on 3.11.x: https://mvnrepository.com/artifact/org.apache.cassandra/cassandra-all/4.0.18 -->
-    <cassandra.version>4.0.18</cassandra.version>
+    <!-- 4.0.21 depends on 3.11.5: https://mvnrepository.com/artifact/org.apache.cassandra/cassandra-all/4.0.21 -->
+    <cassandra.version>4.0.21</cassandra.version>
     <ccm.version>${cassandra.version}</ccm.version>
     <!--
       The driver used internally by cassandra-all for UDFs (must match the version declared in
@@ -25,6 +25,46 @@
   </properties>
   <dependencyManagement>
     <dependencies>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-classes</artifactId>
+        <version>${netty-boringssl.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-boringssl.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-boringssl.version}</version>
+        <classifier>linux-x86_64</classifier>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-boringssl.version}</version>
+        <classifier>linux-aarch_64</classifier>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-boringssl.version}</version>
+        <classifier>osx-x86_64</classifier>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-boringssl.version}</version>
+        <classifier>osx-aarch_64</classifier>
+      </dependency>
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-tcnative-boringssl-static</artifactId>
+        <version>${netty-boringssl.version}</version>
+        <classifier>windows-x86_64</classifier>
+      </dependency>
       <!-- 29-Mar-2022, tatu: Need to force Netty overrides here
         -->
       <dependency>
@@ -91,6 +131,10 @@
       <groupId>com.datastax.oss</groupId>
       <artifactId>java-driver-shaded-guava</artifactId>
       <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
     </dependency>
     <!-- 3rd party dependencies -->
     <dependency>

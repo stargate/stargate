@@ -62,25 +62,25 @@
       Note that this is currently aligned with the metrics version that DropWizard transitively depends on.
       It's probably a good idea to keep the two versions in sync.
     -->
-    <dropwizard.metrics.version>4.2.30</dropwizard.metrics.version>
+    <dropwizard.metrics.version>4.2.40</dropwizard.metrics.version>
     <!--
       Note that this is currently aligned with the Jetty version that DropWizard transitively depends on.
       It's probably a good idea to keep the two versions in sync (or close)
     -->
-    <jetty.version>9.4.56.v20240826</jetty.version>
+    <jetty.version>9.4.58.v20250814</jetty.version>
     <!-- Logging framework likewise in sync -->
-    <slf4j.version>2.0.17</slf4j.version>
-    <logback.version>1.5.32</logback.version>
+    <slf4j.version>2.0.20</slf4j.version>
+    <logback.version>1.5.38</logback.version>
     <!-- And then other 3rd party version dependencies, compile/runtime -->
     <caffeine.version>2.9.3</caffeine.version>
-    <commons-io.version>2.14.0</commons-io.version>
-    <grpc.version>1.70.0</grpc.version>
+    <commons-io.version>2.22.0</commons-io.version>
+    <grpc.version>1.86.0</grpc.version>
     <immutables.version>2.8.8</immutables.version>
     <!-- 14-Apr-2026, tatu: DSE-6.8.62 requires 2.18.x -->
-    <jackson.version>2.18.8</jackson.version>
+    <jackson.version>2.18.13</jackson.version>
     <javatuples.version>1.2</javatuples.version>
     <!-- Make sure micrometer and prometheus versions are in sync  -->
-    <micrometer.version>1.17.2</micrometer.version>
+    <micrometer.version>1.17.4</micrometer.version>
     <prometheus.version>0.16.0</prometheus.version>
     <!-- SnakeYAML needs to be synced with jackson-dataformat-yaml
        most of the time, but occasionally higher for CVEs
@@ -92,15 +92,15 @@
 	 NOTE: upgrading version often breaks persistence backend so make sure
 	 you know what you are doing if/when upgrading
       -->
-    <netty.version>4.1.75.Final</netty.version>
-    <netty-boringssl.version>2.0.51.Final</netty-boringssl.version>
+    <netty.version>4.1.142.Final</netty.version>
+    <netty-boringssl.version>2.0.87.Final</netty-boringssl.version>
     <jacoco.version>0.8.12</jacoco.version>
     <junit.version>5.8.2</junit.version>
     <!-- 01-Oct-2024, tatu: Beyond mockito 5.2.0 needs to remove mockito-inline ref
       -->
     <mockito.version>5.11.0</mockito.version>
     <assertj.version>3.27.7</assertj.version>
-    <awaitility.version>4.2.0</awaitility.version>
+    <awaitility.version>4.4.0</awaitility.version>
   </properties>
   <dependencies>
     <!-- Basic OSGi dependency, provided by container -->
@@ -670,6 +670,12 @@
         <groupId>io.dropwizard.metrics</groupId>
         <artifactId>metrics-graphite</artifactId>
         <version>${dropwizard.metrics.version}</version>
+        <exclusions>
+          <exclusion>
+            <groupId>com.rabbitmq</groupId>
+            <artifactId>amqp-client</artifactId>
+          </exclusion>
+        </exclusions>
       </dependency>
       <!-- 15-Apr-2025, tatu: Sync with DropWizard 2.1.12 -->
       <dependency>
@@ -867,7 +873,37 @@
       <dependency>
         <groupId>org.xerial.snappy</groupId>
         <artifactId>snappy-java</artifactId>
-        <version>1.1.10.10</version>
+        <version>1.1.10.12</version>
+      </dependency>
+      <dependency>
+        <groupId>at.yawk.lz4</groupId>
+        <artifactId>lz4-java</artifactId>
+        <version>1.16.0</version>
+      </dependency>
+      <dependency>
+        <groupId>com.github.luben</groupId>
+        <artifactId>zstd-jni</artifactId>
+        <version>1.6.0-2</version>
+      </dependency>
+      <dependency>
+        <groupId>com.google.guava</groupId>
+        <artifactId>guava</artifactId>
+        <version>33.8.0-jre</version>
+      </dependency>
+      <dependency>
+        <groupId>com.google.guava</groupId>
+        <artifactId>failureaccess</artifactId>
+        <version>1.0.3</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.commons</groupId>
+        <artifactId>commons-lang3</artifactId>
+        <version>3.22.0</version>
+      </dependency>
+      <dependency>
+        <groupId>commons-codec</groupId>
+        <artifactId>commons-codec</artifactId>
+        <version>1.23.0</version>
       </dependency>
       <dependency>
         <groupId>commons-io</groupId>
@@ -882,7 +918,7 @@
       <dependency>
         <groupId>com.nimbusds</groupId>
         <artifactId>nimbus-jose-jwt</artifactId>
-        <version>9.37.4</version>
+        <version>10.11.1</version>
       </dependency>
     </dependencies>
   </dependencyManagement>

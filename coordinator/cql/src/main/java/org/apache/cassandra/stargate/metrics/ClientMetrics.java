@@ -89,6 +89,7 @@ public final class ClientMetrics {
   // Cassandra {4.0.10} - replaced with Micrometer
   private Counter protocolException;
   private Counter unknownException;
+  private Counter authTimeout;
   private Counter totalBytesRead;
   private Counter totalBytesWritten;
   private DistributionSummary bytesReceivedPerMessage;
@@ -113,6 +114,14 @@ public final class ClientMetrics {
 
   public void markUnknownException() {
     unknownException.increment();
+  }
+
+  /**
+   * Marks a connection closed because it did not authenticate within
+   * native_transport_auth_timeout_in_ms.
+   */
+  public void markAuthTimeout() {
+    authTimeout.increment();
   }
 
   public void incrementTotalBytesRead(double value) {
@@ -178,6 +187,7 @@ public final class ClientMetrics {
     this.protocolException = meterRegistry.counter(metric("ProtocolException"));
 
     this.unknownException = meterRegistry.counter(metric("UnknownException"));
+    this.authTimeout = meterRegistry.counter(metric("AuthTimeout"));
 
     totalBytesRead = meterRegistry.counter(metric("TotalBytesRead"));
     totalBytesWritten = meterRegistry.counter(metric("TotalBytesWritten"));

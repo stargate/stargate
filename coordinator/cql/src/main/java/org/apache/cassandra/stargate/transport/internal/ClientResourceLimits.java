@@ -26,8 +26,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.cassandra.metrics.DecayingEstimatedHistogramReservoir;
-import org.apache.cassandra.net.AbstractMessageHandler;
 import org.apache.cassandra.net.ResourceLimits;
+import org.apache.cassandra.stargate.transport.internal.net.AbstractMessageHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -44,7 +44,13 @@ public class ClientResourceLimits {
 
   public static Allocator getAllocatorForEndpoint(InetAddress endpoint) {
     while (true) {
-      Allocator result = PER_ENDPOINT_ALLOCATORS.computeIfAbsent(endpoint, Allocator::new);
+      Allocator result = PER_ENDPOINT_ALLOCATORS.get(endpoint);
+      if (result == null) {
+        // under the lock setEndpointLimit holds, so a new allocator can't miss a limit change
+        synchronized (ClientResourceLimits.class) {
+          result = PER_ENDPOINT_ALLOCATORS.computeIfAbsent(endpoint, Allocator::new);
+        }
+      }
       if (result.acquire()) return result;
 
       PER_ENDPOINT_ALLOCATORS.remove(endpoint, result);
@@ -56,8 +62,12 @@ public class ClientResourceLimits {
   }
 
   public static void setGlobalLimit(long newLimit) {
-    TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytes(newLimit);
-    long existingLimit = GLOBAL_LIMIT.setLimit(getGlobalLimit());
+    long existingLimit;
+    synchronized (ClientResourceLimits.class) {
+      TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytes(newLimit);
+      existingLimit = GLOBAL_LIMIT.setLimit(getGlobalLimit());
+      GLOBAL_QUEUE.signal();
+    }
     logger.info(
         "Changed native_max_transport_requests_in_bytes from {} to {}", existingLimit, newLimit);
   }
@@ -71,11 +81,16 @@ public class ClientResourceLimits {
   }
 
   public static void setEndpointLimit(long newLimit) {
-    long existingLimit = TransportDescriptor.getNativeTransportMaxConcurrentRequestsInBytesPerIp();
-    TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytesPerIp(
-        newLimit); // ensure new instances get the new limit
-    for (Allocator allocator : PER_ENDPOINT_ALLOCATORS.values())
-      existingLimit = allocator.endpointAndGlobal.endpoint().setLimit(newLimit);
+    long existingLimit;
+    synchronized (ClientResourceLimits.class) {
+      existingLimit = TransportDescriptor.getNativeTransportMaxConcurrentRequestsInBytesPerIp();
+      TransportDescriptor.setNativeTransportMaxConcurrentRequestsInBytesPerIp(
+          newLimit); // ensure new instances get the new limit
+      for (Allocator allocator : PER_ENDPOINT_ALLOCATORS.values()) {
+        existingLimit = allocator.endpointAndGlobal.endpoint().setLimit(newLimit);
+        allocator.waitQueue.signal();
+      }
+    }
     logger.info(
         "Changed native_max_transport_requests_in_bytes_per_ip from {} to {}",
         existingLimit,
@@ -155,7 +170,11 @@ public class ClientResourceLimits {
      *     allocation request.
      */
     ResourceLimits.Outcome tryAllocate(long amount) {
-      return endpointAndGlobal.tryAllocate(amount);
+      ResourceLimits.Outcome outcome = endpointAndGlobal.tryAllocate(amount);
+      // the global permits were taken and returned, and V5 handlers may have failed to acquire them
+      // meanwhile
+      if (outcome == ResourceLimits.Outcome.INSUFFICIENT_ENDPOINT) GLOBAL_QUEUE.signal();
+      return outcome;
     }
 
     /**
@@ -178,7 +197,11 @@ public class ClientResourceLimits {
      *     operation completes or, BELOW_LIMIT if neither is. rejected the allocation request.
      */
     ResourceLimits.Outcome release(long amount) {
-      return endpointAndGlobal.release(amount);
+      ResourceLimits.Outcome outcome = endpointAndGlobal.release(amount);
+      // V5 handlers may be waiting for the released permits
+      waitQueue.signal();
+      GLOBAL_QUEUE.signal();
+      return outcome;
     }
 
     @VisibleForTesting
@@ -205,8 +228,9 @@ public class ClientResourceLimits {
    * Used in protocol V5 and later by the AbstractMessageHandler/CQLMessageHandler hierarchy. This
    * hides the allocate/tryAllocate/release methods from EndpointResourceLimits and exposes the
    * endpoint and global limits, along with their corresponding {@link
-   * org.apache.cassandra.net.AbstractMessageHandler.WaitQueue} directly. Provided as an interface
-   * and single implementation for testing (see CQLConnectionTest)
+   * org.apache.cassandra.stargate.transport.internal.net.AbstractMessageHandler.WaitQueue}
+   * directly. Provided as an interface and single implementation for testing (see
+   * CQLConnectionTest)
    */
   interface ResourceProvider {
     ResourceLimits.Limit globalLimit();

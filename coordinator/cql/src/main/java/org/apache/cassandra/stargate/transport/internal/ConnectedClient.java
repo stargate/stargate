@@ -111,13 +111,22 @@ public final class ConnectedClient {
     return connection.channel().pipeline().get(SslHandler.class);
   }
 
+  /**
+   * Returns true once the connection has completed authentication (reached {@link
+   * ConnectionStage#READY}). Client-supplied driver metadata from STARTUP is withheld until then.
+   */
+  public boolean loggedIn() {
+    return connection.stage() == ConnectionStage.READY;
+  }
+
   public Map<String, String> asMap() {
+    boolean withhold = !loggedIn();
     return ImmutableMap.<String, String>builder()
         .put(ADDRESS, remoteAddress().toString())
         .put(USER, username().orElse(UNDEFINED))
         .put(VERSION, String.valueOf(protocolVersion()))
-        .put(DRIVER_NAME, driverName().orElse(UNDEFINED))
-        .put(DRIVER_VERSION, driverVersion().orElse(UNDEFINED))
+        .put(DRIVER_NAME, withhold ? UNDEFINED : driverName().orElse(UNDEFINED))
+        .put(DRIVER_VERSION, withhold ? UNDEFINED : driverVersion().orElse(UNDEFINED))
         .put(REQUESTS, String.valueOf(requestCount()))
         .put(KEYSPACE, keyspace().orElse(""))
         .put(SSL, Boolean.toString(sslEnabled()))

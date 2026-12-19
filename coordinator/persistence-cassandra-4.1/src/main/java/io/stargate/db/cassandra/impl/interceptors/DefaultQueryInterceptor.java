@@ -28,6 +28,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.FBUtilities;
 import org.slf4j.Logger;
@@ -61,7 +62,7 @@ public class DefaultQueryInterceptor implements QueryInterceptor, IEndpointState
       QueryState state,
       QueryOptions options,
       Map<String, ByteBuffer> customPayload,
-      long queryStartNanoTime) {
+      Dispatcher.RequestTime requestTime) {
     if (!isSystemLocalOrPeers(statement)) {
       return null;
     }
@@ -92,7 +93,7 @@ public class DefaultQueryInterceptor implements QueryInterceptor, IEndpointState
     rawStatement.setKeyspace(StargateSystemKeyspace.SYSTEM_KEYSPACE_NAME);
     SelectStatement interceptStatement = rawStatement.prepare(state.getClientState());
 
-    ResultMessage.Rows rows = interceptStatement.execute(state, options, queryStartNanoTime);
+    ResultMessage.Rows rows = interceptStatement.execute(state, options, requestTime);
     return new ResultMessage.Rows(
         new ResultSet(selectStatement.getResultMetadata(), rows.result.rows));
   }

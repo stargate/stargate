@@ -88,6 +88,7 @@ import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.MD5Digest;
 import org.slf4j.Logger;
@@ -116,11 +117,10 @@ public class StargateQueryHandler implements QueryHandler {
       QueryState queryState,
       QueryOptions options,
       Map<String, ByteBuffer> customPayload,
-      long queryStartNanoTime) {
+      Dispatcher.RequestTime requestTime) {
     for (QueryInterceptor interceptor : interceptors) {
       ResultMessage result =
-          interceptor.interceptQuery(
-              statement, queryState, options, customPayload, queryStartNanoTime);
+          interceptor.interceptQuery(statement, queryState, options, customPayload, requestTime);
       if (result != null) {
         return result;
       }
@@ -145,10 +145,10 @@ public class StargateQueryHandler implements QueryHandler {
       QueryState queryState,
       QueryOptions options,
       Map<String, ByteBuffer> customPayload,
-      long queryStartNanoTime)
+      Dispatcher.RequestTime requestTime)
       throws RequestExecutionException, RequestValidationException {
     ResultMessage result =
-        maybeIntercept(statement, queryState, options, customPayload, queryStartNanoTime);
+        maybeIntercept(statement, queryState, options, customPayload, requestTime);
 
     if (result != null) {
       return result;
@@ -158,7 +158,7 @@ public class StargateQueryHandler implements QueryHandler {
       authorizeByToken(customPayload, statement);
     }
 
-    return QueryProcessor.instance.process(statement, queryState, options, queryStartNanoTime);
+    return QueryProcessor.instance.process(statement, queryState, options, requestTime);
   }
 
   @Override
@@ -211,11 +211,11 @@ public class StargateQueryHandler implements QueryHandler {
       QueryState queryState,
       QueryOptions options,
       Map<String, ByteBuffer> customPayload,
-      long queryStartNanoTime)
+      Dispatcher.RequestTime requestTime)
       throws RequestExecutionException, RequestValidationException {
 
     ResultMessage result =
-        maybeIntercept(statement, queryState, options, customPayload, queryStartNanoTime);
+        maybeIntercept(statement, queryState, options, customPayload, requestTime);
 
     if (result != null) {
       return result;
@@ -226,7 +226,7 @@ public class StargateQueryHandler implements QueryHandler {
     }
 
     return QueryProcessor.instance.processPrepared(
-        statement, queryState, options, customPayload, queryStartNanoTime);
+        statement, queryState, options, customPayload, requestTime);
   }
 
   @Override
@@ -235,14 +235,14 @@ public class StargateQueryHandler implements QueryHandler {
       QueryState queryState,
       BatchQueryOptions options,
       Map<String, ByteBuffer> customPayload,
-      long queryStartNanoTime)
+      Dispatcher.RequestTime requestTime)
       throws RequestExecutionException, RequestValidationException {
     if (customPayload != null && customPayload.containsKey("stargate.auth.subject.token")) {
       authorizeByToken(customPayload, batchStatement);
     }
 
     return QueryProcessor.instance.processBatch(
-        batchStatement, queryState, options, customPayload, queryStartNanoTime);
+        batchStatement, queryState, options, customPayload, requestTime);
   }
 
   protected void authorizeByToken(Map<String, ByteBuffer> customPayload, CQLStatement statement) {

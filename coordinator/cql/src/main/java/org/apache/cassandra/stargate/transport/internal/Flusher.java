@@ -144,6 +144,8 @@ abstract class Flusher implements Runnable {
   }
 
   private void processFramedResponse(FlushItem.Framed flush) {
+    if (!flush.channel.isOpen()) return;
+
     Envelope outbound = flush.response;
     if (envelopeSize(outbound.header) >= MAX_FRAMED_PAYLOAD_SIZE) {
       flushLargeMessage(flush.channel, outbound, flush.allocator);
@@ -189,6 +191,10 @@ abstract class Flusher implements Runnable {
   }
 
   private void writeAndFlush(Channel channel, FrameEncoder.Payload payload) {
+    if (!channel.isOpen()) {
+      payload.release();
+      return;
+    }
     // we finish, but not "release" here since we're passing the buffer ownership to
     // FrameEncoder#encode
     payload.finish();

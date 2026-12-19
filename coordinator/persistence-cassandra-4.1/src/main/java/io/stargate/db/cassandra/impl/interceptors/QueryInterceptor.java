@@ -6,6 +6,7 @@ import java.util.Map;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
 /**
@@ -20,7 +21,7 @@ public interface QueryInterceptor {
       QueryState state,
       QueryOptions options,
       Map<String, ByteBuffer> customPayload,
-      long queryStartNanoTime);
+      Dispatcher.RequestTime requestTime);
 
   void register(EventListener listener);
 }

@@ -107,7 +107,7 @@ class StargateQueryHandlerTest extends BaseCassandraTest {
             .build();
 
     KeyspaceMetadata keyspaceMetadata =
-        KeyspaceMetadata.create("ks1", KeyspaceParams.local(), Tables.of(tableMetadata));
+        KeyspaceMetadata.create("ks1", KeyspaceParams.simple(1), Tables.of(tableMetadata));
     if (Schema.instance.getKeyspaceMetadata("ks1") == null) {
       Schema.instance.transform(schema -> schema.withAddedOrUpdated(keyspaceMetadata));
     }
@@ -119,7 +119,8 @@ class StargateQueryHandlerTest extends BaseCassandraTest {
             .build();
 
     KeyspaceMetadata cyclingKeyspaceMetadata =
-        KeyspaceMetadata.create("cycling", KeyspaceParams.local(), Tables.of(cyclingTableMetadata));
+        KeyspaceMetadata.create(
+            "cycling", KeyspaceParams.simple(1), Tables.of(cyclingTableMetadata));
     if (Schema.instance.getKeyspaceMetadata("cycling") == null) {
       Schema.instance.transform(schema -> schema.withAddedOrUpdated(cyclingKeyspaceMetadata));
     }

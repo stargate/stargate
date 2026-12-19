@@ -23,6 +23,7 @@ import io.netty.handler.ssl.SslHandler;
 import io.stargate.auth.AuthenticationService;
 import io.stargate.db.Authenticator;
 import io.stargate.db.ClientInfo;
+import io.stargate.db.DriverInfo;
 import io.stargate.db.Persistence;
 import java.net.InetSocketAddress;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -41,6 +42,7 @@ public class ServerConnection extends Connection {
   private final Persistence.Connection persistenceConnection;
   private final AuthenticationService authentication;
   private volatile ConnectionStage stage;
+  private volatile DriverInfo pendingDriverInfo;
   public final Counter requests = new Counter();
 
   ServerConnection(
@@ -98,6 +100,10 @@ public class ServerConnection extends Connection {
     return stage;
   }
 
+  public void setPendingDriverInfo(DriverInfo driverInfo) {
+    this.pendingDriverInfo = driverInfo;
+  }
+
   void validateNewMessage(Message.Type type, ProtocolVersion version) {
     switch (stage) {
       case ESTABLISHED:
@@ -128,7 +134,7 @@ public class ServerConnection extends Connection {
       case ESTABLISHED:
         if (requestType == Message.Type.STARTUP) {
           if (responseType == Message.Type.AUTHENTICATE) stage = ConnectionStage.AUTHENTICATING;
-          else if (responseType == Message.Type.READY) stage = ConnectionStage.READY;
+          else if (responseType == Message.Type.READY) authenticationComplete();
         }
         break;
       case AUTHENTICATING:
@@ -136,7 +142,7 @@ public class ServerConnection extends Connection {
         assert requestType == Message.Type.AUTH_RESPONSE || requestType == Message.Type.CREDENTIALS;
 
         if (responseType == Message.Type.READY || responseType == Message.Type.AUTH_SUCCESS) {
-          stage = ConnectionStage.READY;
+          authenticationComplete();
           // we won't use the authenticator again, null it so that it can be GC'd
           saslNegotiator = null;
         }
@@ -146,6 +152,29 @@ public class ServerConnection extends Connection {
       default:
         throw new AssertionError();
     }
+  }
+
+  private void authenticationComplete() {
+    stage = ConnectionStage.READY;
+    DriverInfo driverInfo = this.pendingDriverInfo;
+    if (driverInfo != null) {
+      this.pendingDriverInfo = null;
+      clientInfo.registerDriverInfo(driverInfo);
+      getConnectionMetrics().updateDriverInfo(clientInfo);
+    }
+    Channel channel = channel();
+    Runnable completion =
+        () -> {
+          AuthenticationTimeoutHandler handler =
+              channel.pipeline().get(AuthenticationTimeoutHandler.class);
+
+          if (handler != null)
+            handler.markAuthenticationComplete(channel.pipeline().context(handler));
+        };
+
+    // keep handler removal strictly on event loop to avoid race with timeout task
+    if (channel.eventLoop().inEventLoop()) completion.run();
+    else channel.eventLoop().execute(completion);
   }
 
   public Authenticator.SaslNegotiator getSaslNegotiator() {

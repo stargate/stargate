@@ -32,12 +32,14 @@ import io.netty.handler.codec.MessageToMessageDecoder;
 import io.netty.handler.codec.MessageToMessageEncoder;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.net.ResourceLimits;
+import org.apache.cassandra.stargate.exceptions.OverloadedException;
 import org.apache.cassandra.stargate.metrics.ClientMetrics;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
+import org.apache.cassandra.stargate.transport.ServerError;
 import org.apache.cassandra.stargate.transport.internal.messages.ErrorMessage;
+import org.apache.cassandra.stargate.transport.internal.messages.EventMessage;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
 import org.slf4j.Logger;
@@ -144,6 +146,7 @@ public class PreV5Handlers {
               channelPayloadBytesInFlight,
               endpointPayloadTracker.toString(),
               request);
+          request.getSource().release();
           throw ErrorMessage.wrap(
               new OverloadedException(
                   "Server is in overloaded state. Cannot accept more requests at this point"),
@@ -209,12 +212,31 @@ public class PreV5Handlers {
   @ChannelHandler.Sharable
   public static class ProtocolEncoder extends MessageToMessageEncoder<Message> {
     public static final ProtocolEncoder instance = new ProtocolEncoder();
+    private static final Logger logger = LoggerFactory.getLogger(ProtocolEncoder.class);
 
     private ProtocolEncoder() {}
 
     public void encode(ChannelHandlerContext ctx, Message source, List results) {
       ProtocolVersion version = getConnectionVersion(ctx);
-      results.add(source.encode(version));
+      try {
+        results.add(source.encode(version));
+      } catch (Throwable t) {
+        // a response that can't be encoded is answered with a server error, as Dispatcher does for
+        // V5
+        if (!(source instanceof Message.Response) || source instanceof EventMessage) throw t;
+        NoSpamLogger.log(
+            logger,
+            NoSpamLogger.Level.ERROR,
+            1,
+            TimeUnit.MINUTES,
+            "Failed to encode a {} response",
+            source.type,
+            t);
+        ErrorMessage error =
+            ErrorMessage.fromException(new ServerError("Failed to encode the response"));
+        error.setStreamId(source.getStreamId());
+        results.add(error.encode(version));
+      }
     }
   }
 
@@ -234,14 +256,18 @@ public class PreV5Handlers {
       if (ctx.channel().isOpen()) {
         ExceptionHandlers.UnexpectedChannelExceptionHandler handler =
             new ExceptionHandlers.UnexpectedChannelExceptionHandler(ctx.channel(), false);
-        ErrorMessage errorMessage = ErrorMessage.fromException(cause, handler);
-        ChannelFuture future = ctx.writeAndFlush(errorMessage.encode(getConnectionVersion(ctx)));
-        // On protocol exception, close the channel as soon as the message have been sent.
-        // Most cases of PE are wrapped so the type check below is expected to fail more often than
-        // not.
-        // At this moment Fatal exceptions are not thrown in v4, but just as a precaustion we check
-        // for them here
-        if (isFatal(cause)) future.addListener((ChannelFutureListener) f -> ctx.close());
+        ErrorMessage.WithStreamId withStreamId =
+            ErrorMessage.fromExceptionWithStreamId(cause, handler);
+        if (!withStreamId.hasStreamId()) {
+          ctx.close();
+        } else {
+          ChannelFuture future =
+              ctx.writeAndFlush(withStreamId.message.encode(getConnectionVersion(ctx)));
+          // On protocol exception, close the channel as soon as the message have been sent.
+          // Most cases of PE are wrapped and not fatal, so the check below is expected to fail more
+          // often than not.
+          if (isFatal(cause)) future.addListener((ChannelFutureListener) f -> ctx.close());
+        }
       }
       if (Throwables.anyCauseMatches(cause, t -> t instanceof ProtocolException)) {
         // if any ProtocolExceptions is not silent, then handle
@@ -267,9 +293,11 @@ public class PreV5Handlers {
 
     private static boolean isFatal(Throwable cause) {
       return cause
-          instanceof
-          ProtocolException; // this matches previous versions which didn't annotate exceptions as
-      // fatal or not
+              instanceof
+              ProtocolException // this matches previous versions which didn't annotate exceptions
+          // as fatal or not
+          || Throwables.anyCauseMatches(
+              cause, t -> t instanceof ProtocolException && ((ProtocolException) t).isFatal());
     }
   }
 

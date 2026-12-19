@@ -73,6 +73,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.stargate.exceptions.PersistenceException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.transport.Cassandra41TracingIdAccessor;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.Message.Request;
 import org.apache.cassandra.transport.messages.BatchMessage;
@@ -86,6 +87,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MD5Digest;
+import org.apache.cassandra.utils.MonotonicClock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -453,7 +455,11 @@ public class Cassandra41Persistence
             }
             request.setCustomPayload(parameters.customPayload().orElse(null));
 
-            Message.Response response = request.execute(queryState, queryStartNanoTime);
+            Message.Response response =
+                request.execute(
+                    queryState,
+                    new Dispatcher.RequestTime(
+                        queryStartNanoTime, MonotonicClock.Global.preciseTime.now()));
 
             // There is only 2 types of response that can come out: either a ResultMessage (which
             // itself can of different kind), or an ErrorMessage.

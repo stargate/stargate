@@ -27,6 +27,7 @@ import io.stargate.db.Persistence;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -42,6 +43,7 @@ import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.stargate.transport.internal.messages.*;
 import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.UUIDGen;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,6 +51,7 @@ import org.slf4j.LoggerFactory;
 /** A message from the CQL binary protocol. */
 public abstract class Message {
   protected static final Logger logger = LoggerFactory.getLogger(Message.class);
+  private static final String WARNING_TRUNCATED_SUFFIX = " [truncated]";
 
   public interface Codec<M extends Message> extends CBCodec<M> {}
 
@@ -107,7 +110,7 @@ public abstract class Message {
     }
 
     public static Type fromOpcode(int opcode, Direction direction) {
-      if (opcode >= opcodeIdx.length)
+      if (opcode < 0 || opcode >= opcodeIdx.length)
         throw new ProtocolException(String.format("Unknown opcode %d", opcode));
       Type t = opcodeIdx[opcode];
       if (t == null) throw new ProtocolException(String.format("Unknown opcode %d", opcode));
@@ -322,9 +325,9 @@ public abstract class Message {
     EnumSet<Envelope.Header.Flag> flags = EnumSet.noneOf(Envelope.Header.Flag.class);
     @SuppressWarnings("unchecked")
     Codec<Message> codec = (Codec<Message>) this.type.codec;
+    ByteBuf body = null;
     try {
       int messageSize = codec.encodedSize(this, version);
-      ByteBuf body;
       if (this instanceof Response) {
         Response message = (Response) this;
         UUID tracingId = message.getTracingId();
@@ -335,6 +338,7 @@ public abstract class Message {
           if (version.isSmallerThan(ProtocolVersion.V4))
             throw new ProtocolException(
                 "Must not send frame with WARNING flag for native protocol version < 4");
+          warnings = truncateWarnings(warnings);
           messageSize += CBUtil.sizeOfStringList(warnings);
         }
         if (customPayload != null) {
@@ -368,12 +372,7 @@ public abstract class Message {
         }
       }
 
-      try {
-        codec.encode(this, body, version);
-      } catch (Throwable e) {
-        body.release();
-        throw e;
-      }
+      codec.encode(this, body, version);
 
       // if the driver attempted to connect with a protocol version lower than the minimum supported
       // version, respond with a protocol error message with the correct message header for that
@@ -385,8 +384,25 @@ public abstract class Message {
 
       return Envelope.create(type, getStreamId(), responseVersion, flags, body);
     } catch (Throwable e) {
+      if (body != null) body.release();
       throw ErrorMessage.wrap(e, getStreamId());
     }
+  }
+
+  private static List<String> truncateWarnings(List<String> warnings) {
+    List<String> truncated = null;
+    for (int i = 0; i < warnings.size(); i++) {
+      String warning = warnings.get(i);
+      if (warning != null && CBUtil.encodedUTF8Length(warning) > FBUtilities.MAX_UNSIGNED_SHORT) {
+        if (truncated == null) truncated = new ArrayList<>(warnings);
+        truncated.set(
+            i,
+            CBUtil.truncateString(
+                    warning, FBUtilities.MAX_UNSIGNED_SHORT - WARNING_TRUNCATED_SUFFIX.length())
+                + WARNING_TRUNCATED_SUFFIX);
+      }
+    }
+    return truncated == null ? warnings : truncated;
   }
 
   abstract static class Decoder<M extends Message> {

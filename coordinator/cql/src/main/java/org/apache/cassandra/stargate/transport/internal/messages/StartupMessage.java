@@ -17,18 +17,25 @@
  */
 package org.apache.cassandra.stargate.transport.internal.messages;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.netty.buffer.ByteBuf;
 import io.stargate.db.Authenticator;
 import io.stargate.db.DriverInfo;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import org.apache.cassandra.stargate.exceptions.ConfigurationException;
 import org.apache.cassandra.stargate.transport.ProtocolException;
 import org.apache.cassandra.stargate.transport.ProtocolVersion;
 import org.apache.cassandra.stargate.transport.internal.CBUtil;
 import org.apache.cassandra.stargate.transport.internal.Compressor;
+import org.apache.cassandra.stargate.transport.internal.Envelope;
 import org.apache.cassandra.stargate.transport.internal.Message;
+import org.apache.cassandra.stargate.transport.internal.ServerConnection;
+import org.apache.cassandra.stargate.transport.internal.TransportDescriptor;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.commons.lang3.StringEscapeUtils;
+import org.apache.commons.lang3.StringUtils;
 
 /** The initial message of the protocol. Sets up a number of connection options. */
 public class StartupMessage extends Message.Request {
@@ -39,11 +46,23 @@ public class StartupMessage extends Message.Request {
   public static final String DRIVER_VERSION = "DRIVER_VERSION";
   public static final String THROW_ON_OVERLOAD = "THROW_ON_OVERLOAD";
 
+  public static final String STARTUP_CLIENT_OPTION_MAX_COUNT_PROP =
+      "cassandra.startup_client_option.max_count";
+  public static final String STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH_PROP =
+      "cassandra.startup_client_option.key_max_length";
+  public static final String STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH_PROP =
+      "cassandra.startup_client_option.value_max_length";
+
+  static final int DEFAULT_MAX_COUNT = 64;
+  static final int DEFAULT_KEY_MAX_LENGTH = 256;
+  static final int DEFAULT_VALUE_MAX_LENGTH = 1024;
+
   public static final Message.Codec<StartupMessage> codec =
       new Message.Codec<StartupMessage>() {
         @Override
         public StartupMessage decode(ByteBuf body, ProtocolVersion version) {
-          return new StartupMessage(upperCaseKeys(CBUtil.readStringMap(body)));
+          Map<String, String> wireOptions = CBUtil.readStringMap(body);
+          return new StartupMessage(upperCaseKeys(wireOptions), wireOptions);
         }
 
         @Override
@@ -57,15 +76,33 @@ public class StartupMessage extends Message.Request {
         }
       };
 
+  /** The options with their keys upper-cased, which is how the server looks them up. */
   public final Map<String, String> options;
 
+  /**
+   * The options as received on the wire. Validation runs on these rather than on {@link #options}
+   * so that the limits apply to what the client sent: upper-casing changes the UTF-8 length of some
+   * keys and merges keys that differ only in case.
+   */
+  @VisibleForTesting final Map<String, String> wireOptions;
+
   public StartupMessage(Map<String, String> options) {
+    this(options, options);
+  }
+
+  private StartupMessage(Map<String, String> options, Map<String, String> wireOptions) {
     super(Message.Type.STARTUP);
     this.options = options;
+    this.wireOptions = wireOptions;
   }
 
   @Override
   protected CompletableFuture<? extends Response> execute(long queryStartNanoTime) {
+    if (getCustomPayload() != null)
+      throw new ProtocolException("STARTUP message cannot carry a custom payload");
+
+    validateOptions(wireOptions);
+
     String cqlVersion = options.get(CQL_VERSION);
     if (cqlVersion == null)
       throw new ProtocolException("Missing value CQL_VERSION in STARTUP message");
@@ -102,8 +139,8 @@ public class StartupMessage extends Message.Request {
 
     String driverName = options.get(DRIVER_NAME);
     if (null != driverName) {
-      clientInfo().registerDriverInfo(DriverInfo.of(driverName, options.get(DRIVER_VERSION)));
-      connection.getConnectionMetrics().updateDriverInfo(clientInfo());
+      ((ServerConnection) connection)
+          .setPendingDriverInfo(DriverInfo.of(driverName, options.get(DRIVER_VERSION)));
     }
 
     Authenticator authenticator = persistence().getAuthenticator();
@@ -118,6 +155,120 @@ public class StartupMessage extends Message.Request {
     for (Map.Entry<String, String> entry : options.entrySet())
       newMap.put(entry.getKey().toUpperCase(), entry.getValue());
     return newMap;
+  }
+
+  public static void validateClientOptionLimits() {
+    readIntProperty(STARTUP_CLIENT_OPTION_MAX_COUNT_PROP, DEFAULT_MAX_COUNT);
+    readIntProperty(STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH_PROP, DEFAULT_KEY_MAX_LENGTH);
+    readIntProperty(STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH_PROP, DEFAULT_VALUE_MAX_LENGTH);
+  }
+
+  private static int readIntProperty(String key, int defaultValue) {
+    String val = System.getProperty(key);
+    if (val == null) return defaultValue;
+    try {
+      return Integer.parseInt(val);
+    } catch (NumberFormatException e) {
+      throw new ConfigurationException(
+          String.format("%s: invalid integer value '%s'", key, val), false);
+    }
+  }
+
+  private static void validateString(String str, boolean isKey, int maxLength) {
+    if (str == null) {
+      if (isKey) throw new ProtocolException("Startup option keys cannot be null");
+      return;
+    }
+
+    int utf8Length = 0;
+    for (int i = 0; i < str.length(); ) {
+      int cp = str.codePointAt(i);
+
+      if (cp == '\n' || cp == '\r')
+        throw new ProtocolException(
+            String.format(
+                "Startup option %s contains a newline character at index %d",
+                isKey ? "key" : "value", i));
+
+      int type = Character.getType(cp);
+      if ((Character.isISOControl(cp) && cp != '\t')
+          || type == Character.SURROGATE
+          || type == Character.FORMAT
+          || type == Character.LINE_SEPARATOR
+          || type == Character.PARAGRAPH_SEPARATOR) {
+        throw new ProtocolException(
+            String.format(
+                "Startup option %s contains a forbidden control or formatting character at index %d",
+                isKey ? "key" : "value", i));
+      }
+
+      utf8Length += utf8ByteCount(cp);
+      i += Character.charCount(cp);
+    }
+
+    // a negative limit means unlimited
+    if (maxLength < 0 || utf8Length <= maxLength) return;
+
+    String target =
+        isKey
+            ? String.format(
+                "key '%s'", StringEscapeUtils.escapeJava(StringUtils.abbreviate(str, 23)))
+            : "value";
+
+    throw new ProtocolException(
+        String.format(
+            "Startup option %s exceeds maximum byte length: %d (maximum allowed is %d)",
+            target, utf8Length, maxLength));
+  }
+
+  private static int utf8ByteCount(int codePoint) {
+    if (codePoint < 0x80) return 1;
+    if (codePoint < 0x800) return 2;
+    if (codePoint < 0x10000) return 3;
+    return 4;
+  }
+
+  @VisibleForTesting
+  static void validateOptions(Map<String, String> options) {
+    if (options == null || options.isEmpty()) return;
+
+    int maxCount = readIntProperty(STARTUP_CLIENT_OPTION_MAX_COUNT_PROP, DEFAULT_MAX_COUNT);
+    int maxKeyLength =
+        readIntProperty(STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH_PROP, DEFAULT_KEY_MAX_LENGTH);
+    int maxValueLength =
+        readIntProperty(STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH_PROP, DEFAULT_VALUE_MAX_LENGTH);
+
+    if (maxCount >= 0 && options.size() > maxCount)
+      throw new ProtocolException(
+          String.format(
+              "Too many startup options provided: %d (maximum allowed is %d)",
+              options.size(), maxCount));
+
+    for (Map.Entry<String, String> entry : options.entrySet()) {
+      validateString(entry.getKey(), true, maxKeyLength);
+      validateString(entry.getValue(), false, maxValueLength);
+    }
+  }
+
+  /**
+   * Calculates the maximum encoded size of a STARTUP envelope based on the configured client option
+   * limits, capped at {@link TransportDescriptor#getNativeTransportMaxFrameSize()}.
+   */
+  public static long maxEncodedSize() {
+    int count = readIntProperty(STARTUP_CLIENT_OPTION_MAX_COUNT_PROP, DEFAULT_MAX_COUNT);
+    int key = readIntProperty(STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH_PROP, DEFAULT_KEY_MAX_LENGTH);
+    int value =
+        readIntProperty(STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH_PROP, DEFAULT_VALUE_MAX_LENGTH);
+
+    long frameLimit = TransportDescriptor.getNativeTransportMaxFrameSize();
+
+    if (count < 0 || key < 0 || value < 0) return frameLimit;
+
+    long perOption = 2L + key + 2L + value;
+    long remaining = frameLimit - Envelope.Header.LENGTH - 2L;
+    if (remaining <= 0 || count > remaining / perOption) return frameLimit;
+
+    return Envelope.Header.LENGTH + 2L + (long) count * perOption;
   }
 
   @Override
